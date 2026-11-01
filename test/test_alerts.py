@@ -1,5 +1,7 @@
 """test_alerts.py - Replays a price history day by day and shows when alerts fire."""
 
+import _setup  # noqa: F401  (adds the project root to sys.path)
+
 from datetime import datetime, timedelta
 from pathlib import Path
 

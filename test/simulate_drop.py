@@ -1,9 +1,11 @@
 """
 simulate_drop.py - Inserts a fake HIGHER latest price to test drop alerts.
 
-Usage: python simulate_drop.py <watch_id>   (insert the fake reading)
-       python simulate_drop.py --undo       (remove the fake readings)
+Usage: python test/simulate_drop.py <watch_id>   (insert the fake reading)
+       python test/simulate_drop.py --undo       (remove the fake readings)
 """
+
+import _setup  # noqa: F401  (adds the project root to sys.path)
 
 import sqlite3
 import sys

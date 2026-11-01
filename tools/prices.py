@@ -72,9 +72,35 @@ def list_products_on_page(url: str) -> str:
     return UNTRUSTED_BANNER + "\n".join(lines)
 
 
+def get_product_price(url: str) -> str:
+    """Reads the current price of a product page WITHOUT tracking it.
+
+    Use this for one-time price checks and comparisons between stores. Use
+    `track_product` only when the user wants to follow the price over time.
+    If the page has no readable price (some stores block automated access),
+    say so and give the link instead of guessing a price.
+
+    Args:
+        url: Full URL of the exact product page.
+    """
+    print(f"[tool] get_product_price: {url}")
+    try:
+        info = extract_price(url)
+    except (PriceNotFound, FetchError) as error:
+        return f"Could not read a price from that page: {error}"
+    stock = {True: "in stock", False: "out of stock", None: "stock unknown"}[info.in_stock]
+    return (
+        f"{info.title}\n"
+        f"Price: {info.price:,.2f} {info.currency} ({stock})\n"
+        f"Page: {info.url}"
+    )
+
+
 def track_product(url: str, product: str, store: str = "") -> str:
     """Starts tracking the price of a product page and saves today's price.
 
+    Use this ONLY when the user asks to follow, watch or track a price over
+    time. For a one-time price check or comparison, use `get_product_price`.
     Call this with the product page URL you chose. It verifies that the page
     has a readable price. If it fails, try another candidate (at most 3
     attempts) and tell the user honestly if none works.

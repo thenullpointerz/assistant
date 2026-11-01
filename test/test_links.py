@@ -1,5 +1,7 @@
 """test_links.py - Lists product links from a Walmart category and a Sam's search."""
 
+import _setup  # noqa: F401  (adds the project root to sys.path)
+
 from pricewatch.links import list_product_links
 
 PAGES = [

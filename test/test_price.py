@@ -1,5 +1,7 @@
 """test_price.py - Checks that extract_price works on real product pages."""
 
+import _setup  # noqa: F401  (adds the project root to sys.path)
+
 from pricewatch.extract import PriceNotFound, extract_price
 from pricewatch.fetch import FetchError
 

@@ -26,6 +26,7 @@ from tools.read_webpage import read_webpage  # Web page reader tool.
 from pricewatch import storage as pricewatch_storage
 from tools.prices import (
     current_user_id,
+    get_product_price,
     list_products_on_page,
     list_tracked_products,
     search_product_pages,
@@ -78,14 +79,19 @@ BASE_PROMPT = (
     "Use `read_webpage` to open a URL from search results when the snippet "
     "is not enough (prices, specs, job details). If a page cannot be read, "
     "say so instead of guessing, and always give the source URL. "
-    "To track a product's price: first know the user's country (if you do "
-    "not know it, ask once and `remember` it) and use stores of that country "
-    "(sams.com.mx, not samsclub.com). Call `search_product_pages`. If a result "
-    "is the exact product page, use it. If it is a category or search page of "
-    "the right store, call `list_products_on_page` and pick the exact product "
-    "(ignore accessories and unrelated items). Then call `track_product`. "
-    "Report only prices returned by the tools, never invent them, and tell "
-    "the user that price history starts today. "
+    "To look up, compare or track a product's price: first know the user's "
+    "country (if you do not know it, ask once and `remember` it) and use "
+    "stores of that country (sams.com.mx, not samsclub.com). Call "
+    "`search_product_pages`. If a result is the exact product page, use it. "
+    "If it is a category or search page of the right store, call "
+    "`list_products_on_page` and pick the exact product (ignore accessories "
+    "and unrelated items). For a one-time price check or comparison, call "
+    "`get_product_price` on each page and do NOT call `track_product`. Call "
+    "`track_product` only when the user asks to follow a price over time, and "
+    "then tell them that price history starts today. When you compare stores, "
+    "clearly separate the stores whose price you could read from those you "
+    "could not (blocked or unreadable), give a link for the second group, and "
+    "report only prices returned by the tools: never invent or estimate one. "
     "To stop tracking a product: call `list_tracked_products` to find its id, "
     "confirm with the user if they were not explicit, then call `stop_tracking`. "
     "You can learn recipes: when the user teaches you a procedure for a "
@@ -279,7 +285,7 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tools=[
             remember, search_web, get_weather, read_webpage,
             search_product_pages, list_products_on_page,
-            track_product, list_tracked_products, stop_tracking,
+            get_product_price, track_product, list_tracked_products, stop_tracking,
             save_recipe, save_lesson,
         ],  # Tools Gemini is allowed to call
         automatic_function_calling=types.AutomaticFunctionCallingConfig(

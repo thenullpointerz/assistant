@@ -1,5 +1,7 @@
 """test_storage.py - Simulates a before/during-event comparison with fake data."""
 
+import _setup  # noqa: F401  (adds the project root to sys.path)
+
 from pathlib import Path
 
 from pricewatch import storage
