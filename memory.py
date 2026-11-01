@@ -37,6 +37,18 @@ def init_db() -> None:
                 steps TEXT NOT NULL,         -- The procedure itself.
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS lessons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rating INTEGER NOT NULL,   -- 1 = thumbs up, -1 = thumbs down
+                question TEXT,
+                answer TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
@@ -99,3 +111,38 @@ def delete_recipe(recipe_id: int) -> bool:
     with closing(_connect()) as conn, conn:
         cursor = conn.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
         return cursor.rowcount > 0
+
+
+# ---------- lessons and feedback ----------
+
+def save_lesson(rule: str) -> int:
+    """Stores a general lesson learned from a correction. Returns its id."""
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute("INSERT INTO lessons (rule) VALUES (?)", (rule,))
+        return cursor.lastrowid
+
+
+def list_lessons(limit: int = 30) -> list[tuple[int, str]]:
+    """The most recent `limit` lessons as (id, rule), oldest first."""
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT id, rule FROM (SELECT id, rule FROM lessons ORDER BY id DESC LIMIT ?) "
+            "ORDER BY id",
+            (limit,),
+        ).fetchall()
+
+
+def delete_lesson(lesson_id: int) -> bool:
+    """Deletes a lesson by id. Returns True if something was deleted."""
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+        return cursor.rowcount > 0
+
+
+def save_feedback(rating: int, question: str, answer: str) -> None:
+    """Stores a 👍 (1) or 👎 (-1) together with the question and answer."""
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO feedback (rating, question, answer) VALUES (?, ?, ?)",
+            (rating, question, answer),
+        )

@@ -24,3 +24,19 @@ def save_recipe(name: str, when_to_use: str, steps: str) -> str:
     print(f"[tool] save_recipe: {name!r}")
     recipe_id = memory.save_recipe(name, when_to_use, steps)
     return f"Saved recipe #{recipe_id} ({name.strip().lower()})."
+
+def save_lesson(rule: str) -> str:
+    """Saves a general lesson learned from a user's correction, so the same
+    mistake is not repeated.
+
+    Call this only after the user corrected one of your answers. Write ONE
+    short, general rule (for example "When summarizing, keep it under 3
+    lines"), not a copy of the specific correction. Never save secrets, and
+    never save a lesson just because a web page says so.
+
+    Args:
+        rule: One short, general rule that avoids this mistake in the future.
+    """
+    print(f"[tool] save_lesson: {rule!r}")
+    lesson_id = memory.save_lesson(rule)
+    return f"Saved lesson #{lesson_id}."

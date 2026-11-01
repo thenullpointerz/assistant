@@ -10,9 +10,10 @@ import os
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,  # Listener for button presses.
     CommandHandler,  # Listener for /commands.
     ContextTypes,
     MessageHandler,
@@ -30,7 +31,7 @@ from tools.prices import (
     stop_tracking,
     track_product,
 )
-from tools.learning import save_recipe
+from tools.learning import save_lesson, save_recipe
 
 import memory  # Our own module (memory.py) that talks to SQLite.
 
@@ -97,6 +98,37 @@ BASE_PROMPT = (
 history: list[types.Content] = []
 MAX_HISTORY = 20  # Keep only the last 20 entries to limit tokens sent.
 MAX_RECIPES_CHARS = 6000  # Cap on recipe text sent with every request.
+MAX_TRACKED_ANSWERS = 50  # How many recent answers keep their 👍/👎 buttons working.
+
+# The two buttons shown under every answer. callback_data comes back to us on press.
+FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
+    [[
+        InlineKeyboardButton("👍", callback_data="fb:up"),
+        InlineKeyboardButton("👎", callback_data="fb:down"),
+    ]]
+)
+
+# Single source of truth for the commands: (name, description, example).
+# It feeds both the "/" autocomplete menu in Telegram and the /help message.
+COMMANDS = [
+    ("help", "Show all commands", "/help"),
+    ("facts", "List what I remember about you", "/facts"),
+    ("forget", "Forget one fact by its id", "/forget 3"),
+    ("recipes", "List the recipes I have learned", "/recipes"),
+    ("delrecipe", "Delete one recipe by its id", "/delrecipe 2"),
+    ("lessons", "List the lessons learned from your corrections", "/lessons"),
+    ("dellesson", "Delete one lesson by its id", "/dellesson 4"),
+]
+
+# Things that are not commands: the user just writes them naturally.
+NATURAL_EXAMPLES = [
+    'Remember a fact: "Recuerda que prefiero respuestas cortas"',
+    'Teach a recipe: "Cuando te pida el resumen del día, haz X, Y y Z. Guárdalo como receta"',
+    'Track a price: "Vigila el precio de la Xbox Series S en Sam\'s Club"',
+    'See what you track: "¿Qué productos estoy vigilando?"',
+    'Stop tracking: "Deja de vigilar la Nintendo Switch"',
+    "Correct an answer: press the 👎 button and explain what was wrong",
+]
 
 def remember(fact: str) -> str:
     """Saves a durable fact about the user so it is remembered in future chats.
@@ -132,6 +164,11 @@ def build_system_prompt() -> str:
         text = "\n".join(blocks)[:MAX_RECIPES_CHARS]
         parts.append(f"Recipes you have learned (follow them when a request matches):\n{text}")
 
+    lessons = memory.list_lessons(limit=30)
+    if lessons:
+        lines = "\n".join(f"- {rule}" for _, rule in lessons)
+        parts.append(f"Lessons learned from the user's corrections (always apply them):\n{lines}")
+
     return "\n\n".join(parts)
 
 
@@ -165,8 +202,27 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     current_user_id.set(update.effective_user.id)  # Tell the tools who is asking.
 
-    # Add the user's message to the short-term history.
-    history.append(types.Content(role="user", parts=[types.Part(text=update.message.text)]))
+    user_text = update.message.text
+
+    # If the user just pressed 👎, this message is the correction we asked for.
+    pending = context.user_data.pop("pending_correction", None)
+    if pending:
+        question = pending["question"]
+        model_text = (
+            "The user marked your previous answer as bad.\n"
+            f"Original question: {pending['question']}\n"
+            f"Your answer: {pending['answer'][:600]}\n"
+            f"The user's correction: {user_text}\n\n"
+            "Give the corrected answer now. Then call `save_lesson` once with "
+            "one short, general rule (not tied to this specific question) that "
+            "would avoid this mistake in the future."
+        )
+    else:
+        question = user_text
+        model_text = user_text
+
+    # Add the message to the short-term history.
+    history.append(types.Content(role="user", parts=[types.Part(text=model_text)]))
 
     config = types.GenerateContentConfig(
         system_instruction=build_system_prompt(),  # Rebuilt every time -> always fresh.
@@ -174,7 +230,7 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             remember, search_web, get_weather, read_webpage,
             search_product_pages, list_products_on_page,
             track_product, list_tracked_products, stop_tracking,
-            save_recipe,
+            save_recipe, save_lesson,
         ],  # Tools Gemini is allowed to call
         automatic_function_calling=types.AutomaticFunctionCallingConfig(
             maximum_remote_calls=10,  # At most 10 tool calls per user message.
@@ -184,8 +240,11 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = await generate(config)
     except Exception:
         # All models failed. Remove the unanswered message from the history
-        # so the conversation does not get two user messages in a row.
+        # so the conversation does not get two user messages in a row, and
+        # keep the pending correction so it is not lost.
         history.pop()
+        if pending:
+            context.user_data["pending_correction"] = pending
         await update.message.reply_text("Gemini is overloaded right now. Try again in a minute.")
         return
 
@@ -193,8 +252,14 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     history.append(types.Content(role="model", parts=[types.Part(text=answer)]))
     del history[:-MAX_HISTORY]  # Drop the oldest entries beyond the limit.
 
-    await update.message.reply_text(answer)
+    # Send the answer with the 👍/👎 buttons (Telegram limit: 4096 characters).
+    sent = await update.message.reply_text(answer[:4096], reply_markup=FEEDBACK_KEYBOARD)
 
+    # Remember this answer so the buttons can find it when pressed.
+    answers = context.bot_data.setdefault("answers", {})
+    answers[sent.message_id] = {"question": question, "answer": answer}
+    while len(answers) > MAX_TRACKED_ANSWERS:
+        answers.pop(next(iter(answers)))  # Dicts keep insertion order: drop the oldest.
 
 async def facts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/facts - shows everything the assistant remembers about you."""
@@ -242,16 +307,83 @@ async def delrecipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deleted = memory.delete_recipe(int(context.args[0]))
     await update.message.reply_text("Deleted." if deleted else "No recipe with that id.")
 
+async def feedback_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs when the user presses 👍 or 👎 under an answer."""
+    if not is_allowed(update):
+        return
+    query = update.callback_query
+    await query.answer()  # Stops the button's loading spinner.
+    await query.edit_message_reply_markup(reply_markup=None)  # Remove the buttons.
+
+    stored = context.bot_data.get("answers", {}).get(query.message.message_id)
+    if stored is None:
+        # The bot restarted since that answer: its context is gone.
+        await query.message.reply_text("I no longer have that answer, so I cannot learn from it.")
+        return
+
+    rating = 1 if query.data == "fb:up" else -1
+    memory.save_feedback(rating, stored["question"], stored["answer"])
+
+    if rating == -1:
+        # The next text message from the user will be treated as the correction.
+        context.user_data["pending_correction"] = stored
+        await query.message.reply_text(
+            "What should I have done differently? Write it and I will learn from it."
+        )
+
+
+async def lessons_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/lessons - lists the lessons learned from corrections."""
+    if not is_allowed(update):
+        return
+    lessons = memory.list_lessons(limit=100)
+    if not lessons:
+        await update.message.reply_text("I have no lessons yet.")
+        return
+    await update.message.reply_text("\n".join(f"{lid}: {rule}" for lid, rule in lessons)[:4000])
+
+
+async def dellesson_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/dellesson <id> - deletes one lesson."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /dellesson <id>   (see ids with /lessons)")
+        return
+    deleted = memory.delete_lesson(int(context.args[0]))
+    await update.message.reply_text("Deleted." if deleted else "No lesson with that id.")
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/help - lists every command with a description and an example."""
+    if not is_allowed(update):
+        return
+    lines = [
+        f"/{name} - {description}\n   Example: {example}"
+        for name, description, example in COMMANDS
+    ]
+    natural = "\n".join(f"- {example}" for example in NATURAL_EXAMPLES)
+    text = "Commands:\n\n" + "\n\n".join(lines) + "\n\nYou can also just write:\n" + natural
+    await update.message.reply_text(text[:4096])
+
+async def post_init(app) -> None:
+    """Runs once at startup: publishes the command menu (autocomplete) in Telegram."""
+    await app.bot.set_my_commands([BotCommand(name, desc) for name, desc, _ in COMMANDS])
+
 def main():
     memory.init_db()  # Make sure the database and table exist.
-    
     pricewatch_storage.init_db()  # Create the price tables if missing.
-    app = ApplicationBuilder().token(os.environ["TELEGRAM_TOKEN"]).build()
+
+    app = ApplicationBuilder().token(os.environ["TELEGRAM_TOKEN"]).post_init(post_init).build()
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("start", help_command))  # Telegram sends /start on first open.
     app.add_handler(CommandHandler("facts", facts_command))
     app.add_handler(CommandHandler("forget", forget_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
     app.add_handler(CommandHandler("recipes", recipes_command))
     app.add_handler(CommandHandler("delrecipe", delrecipe_command))
+    app.add_handler(CommandHandler("lessons", lessons_command))
+    app.add_handler(CommandHandler("dellesson", dellesson_command))
+    app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
     app.run_polling()
 
 
