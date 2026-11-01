@@ -34,7 +34,7 @@ from tools.prices import (
 )
 from tools.learning import save_lesson, save_recipe
 from google.genai import errors  # Lets us tell server errors (5xx) from quota errors.
-from pricewatch.check import check_all, is_check_due, mark_checked
+from pricewatch.check import REFERENCE_DAYS, check_all, is_check_due, mark_checked
 
 import memory  # Our own module (memory.py) that talks to SQLite.
 import asyncio
@@ -435,13 +435,14 @@ async def run_price_check(bot, only_id: int | None = None) -> list[dict]:
 
     for result in results:
         if result.get("dropped"):
-            drop = (result["previous"] - result["price"]) / result["previous"] * 100
+            reference = result["reference"]
+            drop = (reference - result["price"]) / reference * 100
             await bot.send_message(
                 chat_id=result["user_id"],  # In a private chat, chat id = user id.
                 text=(
                     f"Price drop: {result['title']}\n"
-                    f"{result['previous']:,.2f} -> {result['price']:,.2f} "
-                    f"{result['currency']} (-{drop:.1f}%)\n"
+                    f"Highest price of the last {REFERENCE_DAYS} days: {reference:,.2f}\n"
+                    f"Now: {result['price']:,.2f} {result['currency']} (-{drop:.1f}%)\n"
                     f"{result['url']}"
                 ),
             )

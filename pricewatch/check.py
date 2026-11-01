@@ -4,13 +4,15 @@ detects price drops. It does not need Telegram or Gemini.
 """
 
 import time
-from datetime import datetime, timedelta, timezonex
+from datetime import datetime, timedelta, timezone
+
 from pricewatch import storage
 from pricewatch.extract import PriceNotFound, extract_price
 from pricewatch.fetch import FetchError
 
 PAUSE_SECONDS = 2  # Small pause between stores so we do not hammer them.
-MIN_DROP_PERCENT = 5.0  # Drops smaller than this are ignored (avoids noise).
+MIN_DROP_PERCENT = 5.0  # A price must be at least this % below the reference to alert.
+REFERENCE_DAYS = 30  # The reference price is the highest price of the last N days.
 LAST_CHECK_KEY = "last_full_check"
 
 
@@ -26,6 +28,30 @@ def is_check_due(interval_hours: float) -> bool:
 def mark_checked() -> None:
     """Remembers that a full check just happened (UTC, so time zones never matter)."""
     storage.set_state(LAST_CHECK_KEY, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
+def _should_alert(watch_id: int, price: float, reference: float | None) -> bool:
+    """Decides whether this price deserves a drop alert. It also updates the alert state.
+
+    Rule: alert when the price is at least MIN_DROP_PERCENT below the reference
+    (highest price of the last REFERENCE_DAYS days), but only once per drop:
+    no new alert unless the price falls another MIN_DROP_PERCENT below the price
+    of the last alert, or it recovers above the threshold and drops again.
+    """
+    key = f"last_alert:{watch_id}"
+    factor = 1 - MIN_DROP_PERCENT / 100
+
+    if reference is None or price > reference * factor:
+        storage.delete_state(key)  # Not low enough (or no history): reset the state.
+        return False
+
+    last_alert = storage.get_state(key)
+    if last_alert is not None and price > float(last_alert) * factor:
+        return False  # We already alerted about this drop.
+
+    storage.set_state(key, str(price))
+    return True
+
 
 def check_all(only_id: int | None = None) -> list[dict]:
     """Checks every watch, or only the one with id `only_id` if given."""
@@ -47,18 +73,16 @@ def check_all(only_id: int | None = None) -> list[dict]:
             results.append(result)
             continue
 
-        previous = storage.latest_price(watch["id"])  # Read BEFORE saving the new one.
+        # Read BEFORE saving the new price, so they describe the past.
+        previous = storage.latest_price(watch["id"])
+        reference = storage.reference_price(watch["id"], REFERENCE_DAYS)
         storage.record_price(watch["id"], info.price, info.currency, info.in_stock)
 
-        previous_price = previous["price"] if previous else None
         result["price"] = info.price
         result["currency"] = info.currency
-        result["previous"] = previous_price
-        # A drop = the new price is lower than the last one by at least MIN_DROP_PERCENT.
-        result["dropped"] = (
-            previous_price is not None
-            and info.price <= previous_price * (1 - MIN_DROP_PERCENT / 100)
-        )
+        result["previous"] = previous["price"] if previous else None
+        result["reference"] = reference
+        result["dropped"] = _should_alert(watch["id"], info.price, reference)
         results.append(result)
         time.sleep(PAUSE_SECONDS)
     return results

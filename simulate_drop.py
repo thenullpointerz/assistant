@@ -15,7 +15,8 @@ conn = sqlite3.connect("memory/pricewatch.db")
 with conn:  # Commits on success.
     if sys.argv[1:] == ["--undo"]:
         cursor = conn.execute("DELETE FROM prices WHERE checked_at = ?", (FAKE_DATE,))
-        print(f"Removed {cursor.rowcount} fake reading(s).")
+        conn.execute("DELETE FROM state WHERE key LIKE 'last_alert:%'")  # Reset alert memory.
+        print(f"Removed {cursor.rowcount} fake reading(s) and the alert memory.")
     else:
         watch_id = int(sys.argv[1])
         cursor = conn.execute(

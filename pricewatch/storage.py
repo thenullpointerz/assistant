@@ -8,7 +8,7 @@ Two tables:
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # Separate database file, so pricewatch can work without the assistant.
@@ -173,3 +173,20 @@ def set_state(key: str, value: str) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+def reference_price(watch_id: int, days: int = 30) -> float | None:
+    """Highest price recorded in the last `days` days (None if there are none)."""
+    # Same local-time ISO format that record_price writes, so strings compare right.
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT MAX(price) AS reference FROM prices WHERE watch_id = ? AND checked_at >= ?",
+            (watch_id, cutoff),
+        ).fetchone()
+        return row["reference"]
+
+
+def delete_state(key: str) -> None:
+    """Removes a persistent value (does nothing if it does not exist)."""
+    with closing(_connect()) as conn, conn:
+        conn.execute("DELETE FROM state WHERE key = ?", (key,))
