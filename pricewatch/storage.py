@@ -140,3 +140,16 @@ def all_watches() -> list[dict]:
     with closing(_connect()) as conn:
         rows = conn.execute("SELECT * FROM watches ORDER BY id").fetchall()
         return [dict(row) for row in rows]
+
+
+def delete_watch(user_id: int, watch_id: int) -> bool:
+    """Deletes a watch and, by cascade, all its saved prices.
+
+    The user_id check makes sure nobody can delete another user's watch.
+    Returns True if something was deleted.
+    """
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute(
+            "DELETE FROM watches WHERE id = ? AND user_id = ?", (watch_id, user_id)
+        )
+        return cursor.rowcount > 0

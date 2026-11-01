@@ -27,6 +27,7 @@ from tools.prices import (
     list_products_on_page,
     list_tracked_products,
     search_product_pages,
+    stop_tracking,
     track_product,
 )
 
@@ -79,6 +80,8 @@ BASE_PROMPT = (
     "(ignore accessories and unrelated items). Then call `track_product`. "
     "Report only prices returned by the tools, never invent them, and tell "
     "the user that price history starts today. "
+    "To stop tracking a product: call `list_tracked_products` to find its id, "
+    "confirm with the user if they were not explicit, then call `stop_tracking`. "
     "Write plain text only: no Markdown, no asterisks, and write URLs as "
     "plain links (Telegram does not render Markdown here)."
 )
@@ -153,7 +156,7 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tools=[
             remember, search_web, get_weather, read_webpage,
             search_product_pages, list_products_on_page,
-            track_product, list_tracked_products,
+            track_product, list_tracked_products, stop_tracking,
         ],  # Tools Gemini is allowed to call
         automatic_function_calling=types.AutomaticFunctionCallingConfig(
             maximum_remote_calls=10,  # At most 10 tool calls per user message.

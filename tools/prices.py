@@ -125,3 +125,21 @@ def list_tracked_products() -> str:
         )
         lines.append(f"#{watch['id']} {watch['title']} - {price}\n   {watch['url']}")
     return "\n".join(lines)
+
+def stop_tracking(watch_id: int) -> str:
+    """Stops tracking a product and PERMANENTLY deletes its saved price history.
+
+    Use `list_tracked_products` to find the id (the number after #). If the
+    user did not clearly ask to stop tracking, ask for confirmation first,
+    and say that the price history will be deleted.
+
+    Args:
+        watch_id: Id of the tracked product, as shown by `list_tracked_products`.
+    """
+    print(f"[tool] stop_tracking: {watch_id}")
+    user_id = current_user_id.get()
+    if not user_id:
+        return "No user context."
+    if storage.delete_watch(user_id, watch_id):
+        return f"Stopped tracking #{watch_id} and deleted its price history."
+    return "No tracked product with that id."
