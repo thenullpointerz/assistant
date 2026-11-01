@@ -7,6 +7,7 @@ Flow: Telegram message -> Gemini (system prompt + saved facts + recent chat)
 
 import os
 
+
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -32,8 +33,10 @@ from tools.prices import (
     track_product,
 )
 from tools.learning import save_lesson, save_recipe
+from google.genai import errors  # Lets us tell server errors (5xx) from quota errors.
 
 import memory  # Our own module (memory.py) that talks to SQLite.
+import asyncio
 
 load_dotenv()
 
@@ -42,7 +45,7 @@ load_dotenv()
 client = genai.Client(
     api_key=os.environ["GEMINI_API_KEY"],
     http_options=types.HttpOptions(
-        timeout=30000,  # milliseconds
+        timeout=45000,  # milliseconds
         retry_options=types.HttpRetryOptions(attempts=1),
     ),
 )
@@ -89,6 +92,10 @@ BASE_PROMPT = (
     "`save_recipe`. When a request matches a recipe you know, follow it. If "
     "the user corrects how you applied a recipe, update it with `save_recipe` "
     "using the same name. "
+    "When the user sends a photo of a product, identify the exact model as "
+    "well as you can. If several models look alike (for example Switch, "
+    "Switch OLED, Switch Lite, Switch 2) or you are not sure, say what you "
+    "see and ask which one it is instead of guessing, before looking up prices. "
     "Write plain text only: no Markdown, no asterisks, and write URLs as "
     "plain links (Telegram does not render Markdown here)."
 )
@@ -177,23 +184,35 @@ def is_allowed(update: Update) -> bool:
     return update.effective_user is not None and update.effective_user.id == ALLOWED_USER_ID
 
 async def generate(config: types.GenerateContentConfig):
-    """Calls Gemini, trying each model in MODELS until one works."""
+    """Calls Gemini, trying each model in MODELS until one works.
+
+    Transient server errors (503, 504...) are retried once on the same model
+    after a short pause. Quota errors (429) move straight to the next model.
+    """
     last_error = None
     for model in MODELS:
-        try:
-            return await client.aio.models.generate_content(
-                model=model,
-                contents=history,
-                config=config,
-            )
-        except Exception as error:
-            # Log which model failed and why, then try the next one.
-            last_error = error
-            print(f"Model {model} failed: {str(error)[:600]}")
+        for attempt in (1, 2):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model,
+                    contents=history,
+                    config=config,
+                )
+                print(f"Answered by {model}")  # See which model produced the answer.
+                return response
+            except Exception as error:
+                last_error = error
+                # repr() shows the error type even when its message is empty.
+                print(f"Model {model} failed (attempt {attempt}): {error!r}"[:600])
+                is_server_error = isinstance(error, errors.ServerError)
+                if is_server_error and attempt == 1:
+                    await asyncio.sleep(3)  # Short pause, then retry the same model.
+                    continue
+                break  # Quota/other error, or second failure: next model.
     raise last_error  # Every model failed: let the caller handle it.
 
 async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handler: runs for every normal text message."""
+    """Handler: runs for every text message and every photo."""
     if not is_allowed(update):
         # Stay silent: strangers get no reply, but we log the attempt.
         user = update.effective_user
@@ -202,7 +221,18 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     current_user_id.set(update.effective_user.id)  # Tell the tools who is asking.
 
-    user_text = update.message.text
+    message = update.message
+    # Text messages carry .text; photos carry an optional .caption.
+    user_text = message.text or message.caption or ""
+
+    image_part = None
+    if message.photo:
+        # Telegram sends several sizes of the same photo; the last is the largest.
+        photo_file = await message.photo[-1].get_file()
+        image_bytes = await photo_file.download_as_bytearray()
+        image_part = types.Part.from_bytes(data=bytes(image_bytes), mime_type="image/jpeg")
+        if not user_text:
+            user_text = "What product is in this photo?"
 
     # If the user just pressed 👎, this message is the correction we asked for.
     pending = context.user_data.pop("pending_correction", None)
@@ -218,11 +248,15 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "would avoid this mistake in the future."
         )
     else:
-        question = user_text
+        question = f"[photo] {user_text}" if image_part else user_text
         model_text = user_text
 
-    # Add the message to the short-term history.
-    history.append(types.Content(role="user", parts=[types.Part(text=model_text)]))
+    # Add the message (and the photo, if any) to the short-term history.
+    parts = [types.Part(text=model_text)]
+    if image_part:
+        parts.append(image_part)
+    history.append(types.Content(role="user", parts=parts))
+    turn_index = len(history) - 1  # Position of this message, to slim it down later.
 
     config = types.GenerateContentConfig(
         system_instruction=build_system_prompt(),  # Rebuilt every time -> always fresh.
@@ -247,6 +281,13 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["pending_correction"] = pending
         await update.message.reply_text("Gemini is overloaded right now. Try again in a minute.")
         return
+
+    if image_part:
+        # Do not resend the photo bytes with every later request: keep only text.
+        history[turn_index] = types.Content(
+            role="user",
+            parts=[types.Part(text=model_text + " [the user attached a photo]")],
+        )
 
     answer = response.text or "(empty response)"
     history.append(types.Content(role="model", parts=[types.Part(text=answer)]))
@@ -383,7 +424,7 @@ def main():
     app.add_handler(CommandHandler("lessons", lessons_command))
     app.add_handler(CommandHandler("dellesson", dellesson_command))
     app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
+    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
     app.run_polling()
 
 

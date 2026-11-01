@@ -15,7 +15,45 @@ from pricewatch.fetch import fetch_html
 JSON_LD_PATTERN = re.compile(
     r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', re.DOTALL
 )
+# Microdata: the older schema.org format, e.g. <span itemprop="price">3470.0</span>.
+PRICE_TAG = re.compile(
+    r'<(\w+)([^>]*\bitemprop=["\']price["\'][^>]*)>([^<]*)', re.IGNORECASE
+)
+CURRENCY_TAG = re.compile(
+    r'<[^>]*itemprop=["\']priceCurrency["\'][^>]*>', re.IGNORECASE
+)
+OG_TITLE = re.compile(
+    r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', re.IGNORECASE
+)
 
+
+def _attr(tag: str, name: str) -> str | None:
+    """Value of an HTML attribute inside a tag string, or None."""
+    match = re.search(rf'\b{name}=["\']([^"\']*)["\']', tag, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _read_microdata(url: str, html: str) -> "PriceInfo | None":
+    """Fallback for stores that publish the price as Microdata instead of JSON-LD."""
+    match = PRICE_TAG.search(html)
+    if not match:
+        return None
+    # The price is either in a content="..." attribute or in the tag's text.
+    raw = _attr(match.group(2), "content") or match.group(3)
+    try:
+        price = float(re.sub(r"[^\d.]", "", raw.replace(",", "")))
+    except ValueError:
+        return None
+    if price <= 0:
+        return None
+
+    currency_tag = CURRENCY_TAG.search(html)
+    currency = (_attr(currency_tag.group(0), "content") or "") if currency_tag else ""
+
+    title_match = OG_TITLE.search(html) or re.search(r"<title>(.*?)</title>", html, re.I | re.S)
+    title = title_match.group(1).strip() if title_match else ""
+
+    return PriceInfo(title=title, price=price, currency=currency, in_stock=None, url=url)
 
 class PriceNotFound(Exception):
     """Raised when the page has no readable price."""
@@ -80,5 +118,10 @@ def extract_price(url: str) -> PriceInfo:
                 in_stock=("InStock" in availability) if availability else None,
                 url=final_url,
             )
+
+        # No JSON-LD price found: try the Microdata format before giving up.
+    microdata = _read_microdata(final_url, html)
+    if microdata is not None:
+        return microdata
 
     raise PriceNotFound("No structured price found on this page.")
