@@ -34,6 +34,7 @@ from tools.prices import (
 )
 from tools.learning import save_lesson, save_recipe
 from google.genai import errors  # Lets us tell server errors (5xx) from quota errors.
+from pricewatch.check import check_all
 
 import memory  # Our own module (memory.py) that talks to SQLite.
 import asyncio
@@ -106,6 +107,8 @@ history: list[types.Content] = []
 MAX_HISTORY = 20  # Keep only the last 20 entries to limit tokens sent.
 MAX_RECIPES_CHARS = 6000  # Cap on recipe text sent with every request.
 MAX_TRACKED_ANSWERS = 50  # How many recent answers keep their 👍/👎 buttons working.
+# How often the bot checks the tracked prices (hours). Override it in .env.
+PRICE_CHECK_HOURS = float(os.environ.get("PRICE_CHECK_HOURS", "24"))
 
 # The two buttons shown under every answer. callback_data comes back to us on press.
 FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
@@ -125,16 +128,27 @@ COMMANDS = [
     ("delrecipe", "Delete one recipe by its id", "/delrecipe 2"),
     ("lessons", "List the lessons learned from your corrections", "/lessons"),
     ("dellesson", "Delete one lesson by its id", "/dellesson 4"),
+    ("checkprices", "Check tracked prices now (optionally only one id)", "/checkprices 6"),
 ]
 
 # Things that are not commands: the user just writes them naturally.
 NATURAL_EXAMPLES = [
+    # Memory and learning
     'Remember a fact: "Recuerda que prefiero respuestas cortas"',
     'Teach a recipe: "Cuando te pida el resumen del día, haz X, Y y Z. Guárdalo como receta"',
+    'Use a recipe: just say its name, e.g. "resumen del día"',
+    "Correct an answer: press the 👎 button and explain what was wrong",
+    # Information
+    'Weather: "¿Qué clima hace hoy en Madrid?"',
+    'Web search: "Busca cuál es la última versión estable de Python"',
+    'Read a page: "Lee esta página y resúmela: https://..."',
+    # Prices
+    'Compare prices once: "Compara el precio de la Nintendo Switch OLED en Walmart y Sam\'s Club"',
+    'Prices from a photo: send a photo of a product with "Dame el precio en Walmart y Sam\'s"',
     'Track a price: "Vigila el precio de la Xbox Series S en Sam\'s Club"',
     'See what you track: "¿Qué productos estoy vigilando?"',
     'Stop tracking: "Deja de vigilar la Nintendo Switch"',
-    "Correct an answer: press the 👎 button and explain what was wrong",
+    "Price alerts are automatic: I check tracked prices periodically and message you when one drops"
 ]
 
 def remember(fact: str) -> str:
@@ -406,6 +420,62 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = "Commands:\n\n" + "\n\n".join(lines) + "\n\nYou can also just write:\n" + natural
     await update.message.reply_text(text[:4096])
 
+async def run_price_check(bot, only_id: int | None = None) -> list[dict]:
+    """Checks tracked products (all, or just `only_id`) and alerts on price drops."""
+    # check_all makes blocking network calls: run it in a worker thread so the
+    # bot keeps answering messages while it works.
+    results = await asyncio.to_thread(check_all, only_id)
+    for result in results:
+        if result.get("dropped"):
+            drop = (result["previous"] - result["price"]) / result["previous"] * 100
+            await bot.send_message(
+                chat_id=result["user_id"],  # In a private chat, chat id = user id.
+                text=(
+                    f"Price drop: {result['title']}\n"
+                    f"{result['previous']:,.2f} -> {result['price']:,.2f} "
+                    f"{result['currency']} (-{drop:.1f}%)\n"
+                    f"{result['url']}"
+                ),
+            )
+    return results
+
+
+async def price_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Scheduled job: runs the price check periodically."""
+    try:
+        await run_price_check(context.bot)
+    except Exception as error:
+        # A failed check must never stop the scheduler or the bot.
+        print(f"Price check failed: {error!r}")
+
+
+async def checkprices_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/checkprices [id] - checks tracked prices now (all, or only product #id)."""
+    if not is_allowed(update):
+        return
+    # Optional argument: "/checkprices 6" checks only product #6.
+    only_id = int(context.args[0]) if context.args and context.args[0].isdigit() else None
+
+    await update.message.reply_text("Checking prices...")
+    results = await run_price_check(context.bot, only_id)
+
+    mine = [r for r in results if r["user_id"] == update.effective_user.id]
+    if not mine:
+        await update.message.reply_text(
+            "No tracked product with that id." if only_id else "You are not tracking any product yet."
+        )
+        return
+    lines = []
+    for r in mine:
+        if "error" in r:
+            lines.append(f"#{r['watch_id']} {r['title']}: could not read ({r['error']})")
+            continue
+        was = ""
+        if r["previous"] is not None and r["previous"] != r["price"]:
+            was = f" (was {r['previous']:,.2f})"
+        lines.append(f"#{r['watch_id']} {r['title']}: {r['price']:,.2f} {r['currency']}{was}")
+    await update.message.reply_text("\n".join(lines)[:4000])
+
 async def post_init(app) -> None:
     """Runs once at startup: publishes the command menu (autocomplete) in Telegram."""
     await app.bot.set_my_commands([BotCommand(name, desc) for name, desc, _ in COMMANDS])
@@ -425,6 +495,9 @@ def main():
     app.add_handler(CommandHandler("dellesson", dellesson_command))
     app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
+    app.add_handler(CommandHandler("checkprices", checkprices_command))
+    # Check prices periodically. first=60: first run one minute after startup.
+    app.job_queue.run_repeating(price_check_job, interval=PRICE_CHECK_HOURS * 3600, first=60)
     app.run_polling()
 
 
