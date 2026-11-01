@@ -34,7 +34,7 @@ from tools.prices import (
 )
 from tools.learning import save_lesson, save_recipe
 from google.genai import errors  # Lets us tell server errors (5xx) from quota errors.
-from pricewatch.check import check_all
+from pricewatch.check import check_all, is_check_due, mark_checked
 
 import memory  # Our own module (memory.py) that talks to SQLite.
 import asyncio
@@ -109,7 +109,9 @@ MAX_RECIPES_CHARS = 6000  # Cap on recipe text sent with every request.
 MAX_TRACKED_ANSWERS = 50  # How many recent answers keep their 👍/👎 buttons working.
 # How often the bot checks the tracked prices (hours). Override it in .env.
 PRICE_CHECK_HOURS = float(os.environ.get("PRICE_CHECK_HOURS", "24"))
-
+# How often the bot asks "is a price check due?" (minutes). The question is
+# cheap (one database read); the real check only runs when PRICE_CHECK_HOURS passed.
+DUE_CHECK_MINUTES = float(os.environ.get("DUE_CHECK_MINUTES", "15"))
 # The two buttons shown under every answer. callback_data comes back to us on press.
 FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
     [[
@@ -425,6 +427,12 @@ async def run_price_check(bot, only_id: int | None = None) -> list[dict]:
     # check_all makes blocking network calls: run it in a worker thread so the
     # bot keeps answering messages while it works.
     results = await asyncio.to_thread(check_all, only_id)
+    
+    # Remember when the last FULL check happened. If every product failed (for
+    # example no internet), do not mark it, so the next tick retries.
+    if only_id is None and (not results or any("error" not in r for r in results)):
+        mark_checked()
+
     for result in results:
         if result.get("dropped"):
             drop = (result["previous"] - result["price"]) / result["previous"] * 100
@@ -441,8 +449,11 @@ async def run_price_check(bot, only_id: int | None = None) -> list[dict]:
 
 
 async def price_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Scheduled job: runs the price check periodically."""
+    """Runs every few minutes; only does the real check when it is due."""
     try:
+        if not is_check_due(PRICE_CHECK_HOURS):
+            return  # Not yet: nothing to do.
+        print("[price check] due, running scheduled check")
         await run_price_check(context.bot)
     except Exception as error:
         # A failed check must never stop the scheduler or the bot.
@@ -497,7 +508,7 @@ def main():
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
     app.add_handler(CommandHandler("checkprices", checkprices_command))
     # Check prices periodically. first=60: first run one minute after startup.
-    app.job_queue.run_repeating(price_check_job, interval=PRICE_CHECK_HOURS * 3600, first=60)
+    app.job_queue.run_repeating(price_check_job, interval=DUE_CHECK_MINUTES * 60, first=60)
     app.run_polling()
 
 

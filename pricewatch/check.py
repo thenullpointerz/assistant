@@ -4,14 +4,28 @@ detects price drops. It does not need Telegram or Gemini.
 """
 
 import time
-
+from datetime import datetime, timedelta, timezonex
 from pricewatch import storage
 from pricewatch.extract import PriceNotFound, extract_price
 from pricewatch.fetch import FetchError
 
 PAUSE_SECONDS = 2  # Small pause between stores so we do not hammer them.
-MIN_DROP_PERCENT = 1.0  # Drops smaller than this are ignored (avoids noise).
+MIN_DROP_PERCENT = 5.0  # Drops smaller than this are ignored (avoids noise).
+LAST_CHECK_KEY = "last_full_check"
 
+
+def is_check_due(interval_hours: float) -> bool:
+    """True if no full check has run yet, or the last one is older than the interval."""
+    last = storage.get_state(LAST_CHECK_KEY)
+    if last is None:
+        return True
+    elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last)
+    return elapsed >= timedelta(hours=interval_hours)
+
+
+def mark_checked() -> None:
+    """Remembers that a full check just happened (UTC, so time zones never matter)."""
+    storage.set_state(LAST_CHECK_KEY, datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 def check_all(only_id: int | None = None) -> list[dict]:
     """Checks every watch, or only the one with id `only_id` if given."""

@@ -47,6 +47,10 @@ def init_db() -> None:
                 in_stock INTEGER,          -- 1, 0 or NULL (unknown)
                 checked_at TEXT NOT NULL   -- ISO format: 2026-11-02T09:30:00
             );
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_prices_watch ON prices (watch_id, checked_at);
             """
         )
@@ -153,3 +157,19 @@ def delete_watch(user_id: int, watch_id: int) -> bool:
             "DELETE FROM watches WHERE id = ? AND user_id = ?", (watch_id, user_id)
         )
         return cursor.rowcount > 0
+
+def get_state(key: str) -> str | None:
+    """Reads a small persistent value (e.g. when the last price check ran)."""
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+
+def set_state(key: str, value: str) -> None:
+    """Saves (or updates) a small persistent value."""
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
