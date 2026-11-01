@@ -1,0 +1,136 @@
+"""
+storage.py - SQLite storage for pricewatch.
+
+Two tables:
+  watches: which product URL a user wants to track.
+  prices:  every price reading, with its date.
+"""
+
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+# Separate database file, so pricewatch can work without the assistant.
+DB_PATH = Path("memory") / "pricewatch.db"
+
+
+def _connect() -> sqlite3.Connection:
+    """Opens a connection. Rows can be read like dicts (row["price"])."""
+    DB_PATH.parent.mkdir(exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # Needed for ON DELETE CASCADE.
+    return conn
+
+
+def init_db() -> None:
+    """Creates the tables the first time."""
+    with closing(_connect()) as conn, conn:  # `with conn` commits on success.
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS watches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                query TEXT DEFAULT '',
+                store TEXT DEFAULT '',
+                url TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE (user_id, url)  -- A user cannot watch the same URL twice.
+            );
+            CREATE TABLE IF NOT EXISTS prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+                price REAL NOT NULL,
+                currency TEXT DEFAULT '',
+                in_stock INTEGER,          -- 1, 0 or NULL (unknown)
+                checked_at TEXT NOT NULL   -- ISO format: 2026-11-02T09:30:00
+            );
+            CREATE INDEX IF NOT EXISTS idx_prices_watch ON prices (watch_id, checked_at);
+            """
+        )
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def add_watch(user_id: int, url: str, title: str = "", query: str = "", store: str = "") -> int:
+    """Starts watching a URL for a user. Returns the watch id (existing or new)."""
+    with closing(_connect()) as conn, conn:
+        # INSERT OR IGNORE does nothing if (user_id, url) already exists.
+        conn.execute(
+            "INSERT OR IGNORE INTO watches (user_id, query, store, url, title, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, query, store, url, title, _now()),
+        )
+        row = conn.execute(
+            "SELECT id FROM watches WHERE user_id = ? AND url = ?", (user_id, url)
+        ).fetchone()
+        return row["id"]
+
+
+def record_price(
+    watch_id: int,
+    price: float,
+    currency: str = "",
+    in_stock: bool | None = None,
+    checked_at: str | None = None,
+) -> None:
+    """Saves one price reading. `checked_at` is only set manually in tests."""
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO prices (watch_id, price, currency, in_stock, checked_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (watch_id, price, currency, None if in_stock is None else int(in_stock),
+             checked_at or _now()),
+        )
+
+
+def list_watches(user_id: int) -> list[dict]:
+    """All watches of one user. Each user only ever sees their own."""
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM watches WHERE user_id = ? ORDER BY id", (user_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def price_history(watch_id: int, start: str | None = None, end: str | None = None) -> list[dict]:
+    """Price readings of a watch, oldest first. Optional dates: 'YYYY-MM-DD'."""
+    query = "SELECT price, currency, in_stock, checked_at FROM prices WHERE watch_id = ?"
+    params: list = [watch_id]
+    if start:
+        query += " AND date(checked_at) >= ?"
+        params.append(start)
+    if end:
+        query += " AND date(checked_at) <= ?"
+        params.append(end)
+    query += " ORDER BY checked_at"
+    with closing(_connect()) as conn:
+        return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+
+def summarize_period(watch_id: int, start: str, end: str) -> dict | None:
+    """Count, min, max and average price in a date range (None if no data)."""
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS readings, MIN(price) AS lowest, MAX(price) AS highest, "
+            "AVG(price) AS average FROM prices "
+            "WHERE watch_id = ? AND date(checked_at) BETWEEN ? AND ?",
+            (watch_id, start, end),
+        ).fetchone()
+        if row["readings"] == 0:
+            return None
+        return dict(row)
+
+def latest_price(watch_id: int) -> dict | None:
+    """The most recent price reading of a watch (None if there is none)."""
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT price, currency, in_stock, checked_at FROM prices "
+            "WHERE watch_id = ? ORDER BY checked_at DESC LIMIT 1",
+            (watch_id,),
+        ).fetchone()
+        return dict(row) if row else None
