@@ -30,6 +30,7 @@ from tools.prices import (
     stop_tracking,
     track_product,
 )
+from tools.learning import save_recipe
 
 import memory  # Our own module (memory.py) that talks to SQLite.
 
@@ -82,6 +83,11 @@ BASE_PROMPT = (
     "the user that price history starts today. "
     "To stop tracking a product: call `list_tracked_products` to find its id, "
     "confirm with the user if they were not explicit, then call `stop_tracking`. "
+    "You can learn recipes: when the user teaches you a procedure for a "
+    "recurring task, or asks you to save how you did something, call "
+    "`save_recipe`. When a request matches a recipe you know, follow it. If "
+    "the user corrects how you applied a recipe, update it with `save_recipe` "
+    "using the same name. "
     "Write plain text only: no Markdown, no asterisks, and write URLs as "
     "plain links (Telegram does not render Markdown here)."
 )
@@ -90,7 +96,7 @@ BASE_PROMPT = (
 # Long-term memory is the database; this list only keeps the current thread.
 history: list[types.Content] = []
 MAX_HISTORY = 20  # Keep only the last 20 entries to limit tokens sent.
-
+MAX_RECIPES_CHARS = 6000  # Cap on recipe text sent with every request.
 
 def remember(fact: str) -> str:
     """Saves a durable fact about the user so it is remembered in future chats.
@@ -110,12 +116,23 @@ def remember(fact: str) -> str:
 
 
 def build_system_prompt() -> str:
-    """Base prompt + everything currently stored in long-term memory."""
+    """Base prompt + long-term memory: facts about the user and learned recipes."""
+    parts = [BASE_PROMPT]
+
     facts = memory.list_facts()
-    if not facts:
-        return BASE_PROMPT
-    lines = "\n".join(f"- {text}" for _, text in facts)
-    return f"{BASE_PROMPT}\n\nWhat you know about the user:\n{lines}"
+    if facts:
+        lines = "\n".join(f"- {text}" for _, text in facts)
+        parts.append(f"What you know about the user:\n{lines}")
+
+    recipes = memory.list_recipes()
+    if recipes:
+        blocks = [
+            f"- {name} (use when: {when})\n{steps}" for _, name, when, steps in recipes
+        ]
+        text = "\n".join(blocks)[:MAX_RECIPES_CHARS]
+        parts.append(f"Recipes you have learned (follow them when a request matches):\n{text}")
+
+    return "\n\n".join(parts)
 
 
 def is_allowed(update: Update) -> bool:
@@ -157,6 +174,7 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
             remember, search_web, get_weather, read_webpage,
             search_product_pages, list_products_on_page,
             track_product, list_tracked_products, stop_tracking,
+            save_recipe,
         ],  # Tools Gemini is allowed to call
         automatic_function_calling=types.AutomaticFunctionCallingConfig(
             maximum_remote_calls=10,  # At most 10 tool calls per user message.
@@ -200,6 +218,29 @@ async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deleted = memory.delete_fact(int(context.args[0]))
     await update.message.reply_text("Forgotten." if deleted else "No fact with that id.")
 
+async def recipes_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/recipes - lists the recipes the assistant has learned."""
+    if not is_allowed(update):
+        return
+    recipes = memory.list_recipes()
+    if not recipes:
+        await update.message.reply_text("I have no recipes yet.")
+        return
+    text = "\n\n".join(
+        f"{rid}: {name}\nwhen: {when}\n{steps}" for rid, name, when, steps in recipes
+    )
+    await update.message.reply_text(text[:4000])  # Telegram limit: 4096 chars.
+
+
+async def delrecipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/delrecipe <id> - deletes one recipe."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /delrecipe <id>   (see ids with /recipes)")
+        return
+    deleted = memory.delete_recipe(int(context.args[0]))
+    await update.message.reply_text("Deleted." if deleted else "No recipe with that id.")
 
 def main():
     memory.init_db()  # Make sure the database and table exist.
@@ -209,6 +250,8 @@ def main():
     app.add_handler(CommandHandler("facts", facts_command))
     app.add_handler(CommandHandler("forget", forget_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
+    app.add_handler(CommandHandler("recipes", recipes_command))
+    app.add_handler(CommandHandler("delrecipe", delrecipe_command))
     app.run_polling()
 
 

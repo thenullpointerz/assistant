@@ -1,8 +1,9 @@
 """
 memory.py - Persistent memory stored in a local SQLite database.
 
-Stores short "facts" about the user (preferences, projects, personal data)
-so the assistant keeps them across restarts.
+Stores two kinds of long-term memory:
+  facts:   short facts about the user (preferences, projects, personal data).
+  recipes: reusable procedures the user taught the assistant.
 """
 
 import sqlite3
@@ -20,18 +21,27 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """Creates the facts table the first time the bot runs."""
+    """Creates the tables the first time the bot runs."""
     with closing(_connect()) as conn, conn:  # `with conn` commits on success.
-        conn.execute(
+        conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS facts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 text TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
+            );
+            CREATE TABLE IF NOT EXISTS recipes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,   -- One recipe per name.
+                when_to_use TEXT NOT NULL,   -- When the assistant should apply it.
+                steps TEXT NOT NULL,         -- The procedure itself.
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
+
+# ---------- facts ----------
 
 def save_fact(text: str) -> int:
     """Stores one fact and returns its id."""
@@ -52,4 +62,40 @@ def delete_fact(fact_id: int) -> bool:
     """Deletes a fact by id. Returns True if something was deleted."""
     with closing(_connect()) as conn, conn:
         cursor = conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+        return cursor.rowcount > 0
+
+
+# ---------- recipes ----------
+
+def save_recipe(name: str, when_to_use: str, steps: str) -> int:
+    """Creates a recipe, or updates it if the name already exists. Returns its id."""
+    name = name.strip().lower()
+    with closing(_connect()) as conn, conn:
+        # UPSERT: insert, or update the existing row when the name is taken.
+        conn.execute(
+            """
+            INSERT INTO recipes (name, when_to_use, steps) VALUES (?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                when_to_use = excluded.when_to_use,
+                steps = excluded.steps,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (name, when_to_use, steps),
+        )
+        row = conn.execute("SELECT id FROM recipes WHERE name = ?", (name,)).fetchone()
+        return row[0]
+
+
+def list_recipes() -> list[tuple[int, str, str, str]]:
+    """Returns every recipe as (id, name, when_to_use, steps)."""
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT id, name, when_to_use, steps FROM recipes ORDER BY id"
+        ).fetchall()
+
+
+def delete_recipe(recipe_id: int) -> bool:
+    """Deletes a recipe by id. Returns True if something was deleted."""
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
         return cursor.rowcount > 0
