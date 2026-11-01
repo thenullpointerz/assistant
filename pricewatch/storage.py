@@ -134,3 +134,9 @@ def latest_price(watch_id: int) -> dict | None:
             (watch_id,),
         ).fetchone()
         return dict(row) if row else None
+
+def all_watches() -> list[dict]:
+    """Every watch of every user (used by the daily price check)."""
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT * FROM watches ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
