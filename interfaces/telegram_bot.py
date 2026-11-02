@@ -1,0 +1,309 @@
+"""
+telegram_bot.py - Telegram interface for the assistant.
+
+It only translates between Telegram and the core: it receives updates, calls
+the Assistant and shows the result (with 👍/👎 buttons). The assistant's own
+logic lives in core/.
+"""
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,  # Listener for button presses.
+    CommandHandler,  # Listener for /commands.
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import memory  # Long-term memory (SQLite): used by the /facts, /recipes... commands.
+from core import config  # Loads .env on import.
+from core.assistant import (
+    MAX_TRACKED_ANSWERS,
+    RATE_NEEDS_CORRECTION,
+    RATE_UNKNOWN,
+    Assistant,
+    AssistantBusy,
+)
+from core.price_checks import (
+    format_check_summary,
+    format_drop_alert,
+    run_due_price_check,
+    run_price_check,
+)
+from pricewatch import storage as pricewatch_storage
+
+# The assistant this interface talks to (tests can replace it).
+assistant = Assistant()
+
+# The two buttons shown under every answer. callback_data comes back to us on press.
+FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
+    [[
+        InlineKeyboardButton("👍", callback_data="fb:up"),
+        InlineKeyboardButton("👎", callback_data="fb:down"),
+    ]]
+)
+
+# Single source of truth for the commands: (name, description, example).
+# It feeds both the "/" autocomplete menu in Telegram and the /help message.
+COMMANDS = [
+    ("help", "Show all commands", "/help"),
+    ("facts", "List what I remember about you", "/facts"),
+    ("forget", "Forget one fact by its id", "/forget 3"),
+    ("recipes", "List the recipes I have learned", "/recipes"),
+    ("delrecipe", "Delete one recipe by its id", "/delrecipe 2"),
+    ("lessons", "List the lessons learned from your corrections", "/lessons"),
+    ("dellesson", "Delete one lesson by its id", "/dellesson 4"),
+    ("checkprices", "Check tracked prices now (optionally only one id)", "/checkprices 6"),
+]
+
+# Things that are not commands: the user just writes them naturally.
+NATURAL_EXAMPLES = [
+    # Memory and learning
+    'Remember a fact: "Recuerda que prefiero respuestas cortas"',
+    'Teach a recipe: "Cuando te pida el resumen del día, haz X, Y y Z. Guárdalo como receta"',
+    'Use a recipe: just say its name, e.g. "resumen del día"',
+    "Correct an answer: press the 👎 button and explain what was wrong",
+    # Information
+    'Weather: "¿Qué clima hace hoy en Madrid?"',
+    'Web search: "Busca cuál es la última versión estable de Python"',
+    'Read a page: "Lee esta página y resúmela: https://..."',
+    # Prices
+    'Compare prices once: "Compara el precio de la Nintendo Switch OLED en Walmart y Sam\'s Club"',
+    'Prices from a photo: send a photo of a product with "Dame el precio en Walmart y Sam\'s"',
+    'Track a price: "Vigila el precio de la Xbox Series S en Sam\'s Club"',
+    'See what you track: "¿Qué productos estoy vigilando?"',
+    'Stop tracking: "Deja de vigilar la Nintendo Switch"',
+    "Price alerts are automatic: I check tracked prices periodically and message you when one drops",
+]
+
+
+def is_allowed(update: Update) -> bool:
+    """True only for the single authorized Telegram user."""
+    return update.effective_user is not None and update.effective_user.id == config.ALLOWED_USER_ID
+
+
+# ---------- Messages ----------
+
+async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handler: runs for every text message and every photo."""
+    if not is_allowed(update):
+        # Stay silent: strangers get no reply, but we log the attempt.
+        user = update.effective_user
+        print(f"Ignored message from unauthorized user {user.id if user else 'unknown'}")
+        return
+
+    message = update.message
+    # Text messages carry .text; photos carry an optional .caption.
+    text = message.text or message.caption or ""
+
+    image = None
+    if message.photo:
+        # Telegram sends several sizes of the same photo; the last is the largest.
+        photo_file = await message.photo[-1].get_file()
+        image = bytes(await photo_file.download_as_bytearray())
+
+    try:
+        result = await assistant.handle_message(update.effective_user.id, text, image)
+    except AssistantBusy:
+        await message.reply_text("Gemini is overloaded right now. Try again in a minute.")
+        return
+
+    # Send the answer with the 👍/👎 buttons (Telegram limit: 4096 characters).
+    sent = await message.reply_text(result.text[:4096], reply_markup=FEEDBACK_KEYBOARD)
+
+    # Remember which assistant answer this Telegram message holds, so the buttons can find it.
+    answers = context.bot_data.setdefault("answers", {})
+    answers[sent.message_id] = result.answer_id
+    while len(answers) > MAX_TRACKED_ANSWERS:
+        answers.pop(next(iter(answers)))  # Dicts keep insertion order: drop the oldest.
+
+
+async def feedback_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs when the user presses 👍 or 👎 under an answer."""
+    if not is_allowed(update):
+        return
+    query = update.callback_query
+    await query.answer()  # Stops the button's loading spinner.
+    await query.edit_message_reply_markup(reply_markup=None)  # Remove the buttons.
+
+    answer_id = context.bot_data.get("answers", {}).get(query.message.message_id)
+    if answer_id is None:
+        # The bot restarted since that answer: its context is gone.
+        await query.message.reply_text("I no longer have that answer, so I cannot learn from it.")
+        return
+
+    rating = 1 if query.data == "fb:up" else -1
+    outcome = assistant.rate(update.effective_user.id, answer_id, rating)
+
+    if outcome == RATE_UNKNOWN:
+        await query.message.reply_text("I no longer have that answer, so I cannot learn from it.")
+    elif outcome == RATE_NEEDS_CORRECTION:
+        # The next text message from the user will be treated as the correction.
+        await query.message.reply_text(
+            "What should I have done differently? Write it and I will learn from it."
+        )
+
+
+# ---------- Commands ----------
+
+async def facts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/facts - shows everything the assistant remembers about you."""
+    if not is_allowed(update):
+        return
+    facts = memory.list_facts()
+    if not facts:
+        await update.message.reply_text("I don't remember anything yet.")
+        return
+    await update.message.reply_text("\n".join(f"{fid}: {text}" for fid, text in facts))
+
+
+async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/forget <id> - deletes one remembered fact."""
+    if not is_allowed(update):
+        return
+    # context.args holds the words after the command, e.g. ["3"] for "/forget 3".
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /forget <id>   (see ids with /facts)")
+        return
+    deleted = memory.delete_fact(int(context.args[0]))
+    await update.message.reply_text("Forgotten." if deleted else "No fact with that id.")
+
+
+async def recipes_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/recipes - lists the recipes the assistant has learned."""
+    if not is_allowed(update):
+        return
+    recipes = memory.list_recipes()
+    if not recipes:
+        await update.message.reply_text("I have no recipes yet.")
+        return
+    text = "\n\n".join(
+        f"{rid}: {name}\nwhen: {when}\n{steps}" for rid, name, when, steps in recipes
+    )
+    await update.message.reply_text(text[:4000])  # Telegram limit: 4096 chars.
+
+
+async def delrecipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/delrecipe <id> - deletes one recipe."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /delrecipe <id>   (see ids with /recipes)")
+        return
+    deleted = memory.delete_recipe(int(context.args[0]))
+    await update.message.reply_text("Deleted." if deleted else "No recipe with that id.")
+
+
+async def lessons_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/lessons - lists the lessons learned from corrections."""
+    if not is_allowed(update):
+        return
+    lessons = memory.list_lessons(limit=100)
+    if not lessons:
+        await update.message.reply_text("I have no lessons yet.")
+        return
+    await update.message.reply_text("\n".join(f"{lid}: {rule}" for lid, rule in lessons)[:4000])
+
+
+async def dellesson_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/dellesson <id> - deletes one lesson."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /dellesson <id>   (see ids with /lessons)")
+        return
+    deleted = memory.delete_lesson(int(context.args[0]))
+    await update.message.reply_text("Deleted." if deleted else "No lesson with that id.")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/help - lists every command with a description and an example."""
+    if not is_allowed(update):
+        return
+    lines = [
+        f"/{name} - {description}\n   Example: {example}"
+        for name, description, example in COMMANDS
+    ]
+    natural = "\n".join(f"- {example}" for example in NATURAL_EXAMPLES)
+    text = "Commands:\n\n" + "\n\n".join(lines) + "\n\nYou can also just write:\n" + natural
+    await update.message.reply_text(text[:4096])
+
+
+# ---------- Price checks ----------
+
+async def send_drop_alerts(bot, results: list[dict]) -> None:
+    """Sends a Telegram message for every result whose price dropped."""
+    for result in results:
+        if result.get("dropped"):
+            await bot.send_message(
+                chat_id=result["user_id"],  # In a private chat, chat id = user id.
+                text=format_drop_alert(result),
+            )
+
+
+async def price_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs every few minutes; only does the real check when it is due."""
+    try:
+        results = await run_due_price_check()
+        if results:
+            await send_drop_alerts(context.bot, results)
+    except Exception as error:
+        # A failed check must never stop the scheduler or the bot.
+        print(f"Price check failed: {error!r}")
+
+
+async def checkprices_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/checkprices [id] - checks tracked prices now (all, or only product #id)."""
+    if not is_allowed(update):
+        return
+    # Optional argument: "/checkprices 6" checks only product #6.
+    only_id = int(context.args[0]) if context.args and context.args[0].isdigit() else None
+
+    await update.message.reply_text("Checking prices...")
+    results = await run_price_check(only_id)
+    await send_drop_alerts(context.bot, results)
+
+    mine = [r for r in results if r["user_id"] == update.effective_user.id]
+    if not mine:
+        await update.message.reply_text(
+            "No tracked product with that id." if only_id else "You are not tracking any product yet."
+        )
+        return
+    await update.message.reply_text(format_check_summary(mine)[:4000])
+
+
+# ---------- Startup ----------
+
+async def post_init(app) -> None:
+    """Runs once at startup: publishes the command menu (autocomplete) in Telegram."""
+    await app.bot.set_my_commands([BotCommand(name, desc) for name, desc, _ in COMMANDS])
+
+
+def build_application():
+    """Creates the Telegram application with all its handlers and its scheduled job."""
+    if not config.TELEGRAM_TOKEN:
+        raise SystemExit("TELEGRAM_TOKEN is missing in .env")
+
+    memory.init_db()  # Make sure the database and tables exist.
+    pricewatch_storage.init_db()  # Create the price tables if missing.
+
+    app = ApplicationBuilder().token(config.TELEGRAM_TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("start", help_command))  # Telegram sends /start on first open.
+    app.add_handler(CommandHandler("facts", facts_command))
+    app.add_handler(CommandHandler("forget", forget_command))
+    app.add_handler(CommandHandler("recipes", recipes_command))
+    app.add_handler(CommandHandler("delrecipe", delrecipe_command))
+    app.add_handler(CommandHandler("lessons", lessons_command))
+    app.add_handler(CommandHandler("dellesson", dellesson_command))
+    app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
+    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
+    app.add_handler(CommandHandler("checkprices", checkprices_command))
+    # Check prices periodically. first=60: first run one minute after startup.
+    app.job_queue.run_repeating(price_check_job, interval=config.DUE_CHECK_MINUTES * 60, first=60)
+    return app
+
+
+def main() -> None:
+    build_application().run_polling()

@@ -1,8 +1,25 @@
 """
-learning.py - Tools that let the assistant learn reusable recipes.
+learning.py - Tools that let the assistant learn: facts, recipes and lessons.
 """
 
 import memory
+
+
+def remember(fact: str) -> str:
+    """Saves a durable fact about the user so it is remembered in future chats.
+
+    Call this when the user shares a stable preference, goal, project or
+    personal detail, or asks you to remember something. Write the fact as one
+    short, self-contained sentence (e.g. "User prefers short answers").
+
+    Args:
+        fact: One short sentence describing the fact to remember.
+    """
+    # Gemini reads this docstring to learn WHEN and HOW to use the tool,
+    # so keep it accurate. The SDK runs this function automatically when
+    # the model decides to call it.
+    fact_id = memory.save_fact(fact)
+    return f"Saved fact #{fact_id}."
 
 
 def save_recipe(name: str, when_to_use: str, steps: str) -> str:
@@ -24,6 +41,7 @@ def save_recipe(name: str, when_to_use: str, steps: str) -> str:
     print(f"[tool] save_recipe: {name!r}")
     recipe_id = memory.save_recipe(name, when_to_use, steps)
     return f"Saved recipe #{recipe_id} ({name.strip().lower()})."
+
 
 def save_lesson(rule: str) -> str:
     """Saves a general lesson learned from a user's correction, so the same

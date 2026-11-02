@@ -20,7 +20,10 @@ A personal AI assistant that lives in Telegram. It runs on free tools only (Gemi
 ## How it works
 
 ```
-Telegram message ──► bot.py
+Telegram message ──► interfaces/telegram_bot.py        (only translates Telegram <-> core)
+                      │
+                      ▼
+                    core/assistant.py                  (the brain)
                       │  builds the system prompt:
                       │  base instructions + facts + recipes + lessons
                       ▼
@@ -31,23 +34,33 @@ Telegram message ──► bot.py
                     answer ──► Telegram (with 👍/👎 buttons)
 ```
 
+The brain (`core/`) knows nothing about Telegram. An interface only calls `Assistant.handle_message(user_id, text, image)`, shows the returned `Reply`, and calls `Assistant.rate(...)` when the user presses 👍/👎. Who is allowed to talk to the assistant is decided by each interface. This is what lets a different front end (a web app, for example) be added later without touching the assistant itself.
+
 "Learning" does not retrain the model. The assistant improves because the instructions, facts, recipes and lessons it reads before answering keep growing. You can inspect and delete all of them with commands.
 
 ## Project structure
 
 ```
 assistant/
-├── bot.py               Telegram handlers, prompt building, Gemini calls, scheduled price checks
+├── bot.py               Entry point (python bot.py): starts the Telegram interface
 ├── memory.py            SQLite long-term memory: facts, recipes, lessons, feedback
 ├── list_models.py       Lists the Gemini models available to your API key
 ├── requirements.txt
 ├── .env.example         Template for your .env
+├── core/                The assistant's brain: no dependency on any chat interface
+│   ├── config.py          Settings from .env (loads it on import)
+│   ├── prompts.py         System prompt: base instructions + facts, recipes, lessons
+│   ├── llm.py             Gemini client with model fallback and retries
+│   ├── assistant.py       Assistant: sessions, handle_message(), rate(), the list of tools
+│   └── price_checks.py    Periodic price checks and the text of their alerts
+├── interfaces/          Ways of talking to the assistant
+│   └── telegram_bot.py    Telegram handlers, commands, buttons, scheduled job
 ├── tools/               Functions the model can call (one file per capability)
 │   ├── web_search.py      DuckDuckGo search
 │   ├── weather.py         Open-Meteo weather
 │   ├── read_webpage.py    Page text extraction, with protection against internal addresses
 │   ├── prices.py          Price tools (thin wrappers around pricewatch)
-│   └── learning.py        save_recipe, save_lesson
+│   └── learning.py        remember, save_recipe, save_lesson
 ├── pricewatch/          Stand-alone price tracker (no Telegram or Gemini dependency)
 │   ├── fetch.py           Safe page download
 │   ├── extract.py         Price extraction (JSON-LD, then Microdata)
@@ -176,12 +189,17 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
+Before merging a change into `main`, run the four offline scripts (`test_storage.py`, `test_alerts.py`, `test_core.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
+
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
 | Script | What it checks | Needs |
 |---|---|---|
 | `test_storage.py` | Price storage and period summaries, with fake data | Offline, throwaway DB |
 | `test_alerts.py` | Alert rules replayed day by day | Offline, throwaway DB |
+| `test_core.py` | The brain with a fake Gemini: history, memory in the prompt, photos, 👍/👎 and corrections, failures, per-user sessions, limits | Offline, throwaway DB |
+| `test_telegram_interface.py` | Telegram handlers with fake updates: access control, messages, photos, buttons, every command, price alerts, startup wiring | Offline, throwaway DB |
+| `test_core_live.py` | The brain end to end with the real Gemini, including a tool call | A few API requests |
 | `test_price.py` | Price extraction on real product pages | Internet |
 | `test_links.py` | Product link extraction on category/search pages | Internet |
 | `test_search.py` | Product page search | Internet |
@@ -208,6 +226,7 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 ## Roadmap
 
 - Always-on hosting (cloud VM or a home computer) so price checks and alerts never pause.
+- A second interface on top of `core/` (a small authenticated API plus an installable web app), keeping Telegram for alerts.
 - Voice notes (Whisper on Groq).
 - Email and calendar summaries, with drafts that you approve.
 - Job search.
