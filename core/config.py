@@ -23,6 +23,17 @@ MODELS = [os.environ["GEMINI_MODEL"]] + [
     if name.strip()
 ]
 
+# ---------- Speech to text (Whisper on Groq) ----------
+# Optional: without a key, voice notes are answered with a "not configured" message.
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+
+# Model names change: list the ones your key can use with Groq's /models endpoint.
+GROQ_STT_MODEL = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+
+# Language hint for Whisper (ISO code such as "es" or "en"). Empty = detect it.
+GROQ_STT_LANGUAGE = os.environ.get("GROQ_STT_LANGUAGE", "")
+
 # ---------- Price tracking ----------
 
 # How often the tracked prices are checked (hours).

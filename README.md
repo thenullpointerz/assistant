@@ -15,6 +15,7 @@ A personal AI assistant that lives in Telegram. It runs on free tools only (Gemi
 - **Feedback loop**: every answer has 👍/👎 buttons. 👎 asks what was wrong, gives a corrected answer and saves a lesson. All ratings are stored for a possible future fine-tune.
 - **Tools** the model decides to call by itself: web search, weather, web page reader, product price lookup and tracking.
 - **Photos**: send a photo of a product and ask for prices; the model identifies it and uses the tools.
+- **Voice notes**: speak instead of typing. The audio is transcribed with Whisper (Groq), shown back to you, and then handled like any typed message.
 - **Price tracking** (`pricewatch`): history per product, periodic checks, and a Telegram alert when a price drops.
 
 ## How it works
@@ -52,7 +53,8 @@ assistant/
 │   ├── prompts.py         System prompt: base instructions + facts, recipes, lessons
 │   ├── llm.py             Gemini client with model fallback and retries
 │   ├── assistant.py       Assistant: sessions, handle_message(), rate(), the list of tools
-│   └── price_checks.py    Periodic price checks and the text of their alerts
+│   ├── price_checks.py    Periodic price checks and the text of their alerts
+│   └── transcribe.py      Speech to text (Whisper on Groq)
 ├── interfaces/          Ways of talking to the assistant
 │   └── telegram_bot.py    Telegram handlers, commands, buttons, scheduled job
 ├── tools/               Functions the model can call (one file per capability)
@@ -78,6 +80,7 @@ assistant/
 - Python 3.10 or newer (developed on 3.12).
 - A Telegram account and a bot token from [@BotFather](https://t.me/BotFather).
 - A Gemini API key from [Google AI Studio](https://aistudio.google.com) (free tier, no card needed).
+- Optional, for voice notes: a Groq API key from [console.groq.com](https://console.groq.com) (free tier).
 
 ## Setup
 
@@ -115,6 +118,9 @@ The bot ignores everyone except `TELEGRAM_USER_ID`. If you do not know your ID, 
 | `GEMINI_FALLBACK_MODELS` | no | Comma-separated models tried in order when the main one fails. |
 | `TELEGRAM_TOKEN` | yes | Bot token from @BotFather. |
 | `TELEGRAM_USER_ID` | yes | Numeric ID of the only user allowed to use the bot. |
+| `GROQ_API_KEY` | no | Groq API key. Needed only for voice notes. |
+| `GROQ_STT_MODEL` | no | Whisper model on Groq. Default `whisper-large-v3-turbo`. |
+| `GROQ_STT_LANGUAGE` | no | Language hint for Whisper (`es`, `en`...). Default: detect it. |
 | `PRICE_CHECK_HOURS` | no | Hours between price checks. Default `24`. |
 | `DUE_CHECK_MINUTES` | no | How often the bot asks "is a check due?". Default `15`. |
 
@@ -146,6 +152,7 @@ Typing `/` in Telegram shows the same list as an autocomplete menu. Commands are
 - Track a price over time: "Track the price of the Xbox Series S at Sam's Club".
 - List or stop tracking: "What am I tracking?", "Stop tracking the Nintendo Switch".
 - Send a photo of a product and ask for its price in some stores.
+- Send a voice note (or an audio file, up to 3 minutes) instead of typing. The bot first shows what it understood (`🎤 ...`) so you can spot mistakes.
 - Correct an answer: press 👎 and explain what was wrong.
 
 ## Price tracking
@@ -172,6 +179,7 @@ There are two ways to ask for a price. A **one-time lookup or comparison** reads
 
 - Everything the assistant stores lives in `memory/` (`assistant.db`, `pricewatch.db`). It is git-ignored: back it up yourself.
 - Prompts, facts, recipes, lessons, search results and photos are sent to Google (Gemini). On the free tier Google may use them to improve its products. Do not send passwords, financial data, ID documents or private photos.
+- Voice notes are sent to Groq to be transcribed (the text then goes to Gemini like any message). Do not send voice notes with sensitive information.
 - Secrets live only in `.env` (git-ignored). If the bot token leaks, revoke it with `/revoke` in @BotFather.
 
 ## Security notes
@@ -189,7 +197,7 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
-Before merging a change into `main`, run the four offline scripts (`test_storage.py`, `test_alerts.py`, `test_core.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
+Before merging a change into `main`, run the five offline scripts (`test_storage.py`, `test_alerts.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
 
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
@@ -198,8 +206,10 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 | `test_storage.py` | Price storage and period summaries, with fake data | Offline, throwaway DB |
 | `test_alerts.py` | Alert rules replayed day by day | Offline, throwaway DB |
 | `test_core.py` | The brain with a fake Gemini: history, memory in the prompt, photos, 👍/👎 and corrections, failures, per-user sessions, limits | Offline, throwaway DB |
-| `test_telegram_interface.py` | Telegram handlers with fake updates: access control, messages, photos, buttons, every command, price alerts, startup wiring | Offline, throwaway DB |
+| `test_transcribe.py` | The speech-to-text client with a fake Groq: request format, language hint, quota and network errors, key never leaked | Offline |
+| `test_telegram_interface.py` | Telegram handlers with fake updates: access control, messages, photos, voice notes, buttons, every command, price alerts, startup wiring | Offline, throwaway DB |
 | `test_core_live.py` | The brain end to end with the real Gemini, including a tool call | A few API requests |
+| `test_transcribe_live.py` | Transcribes real audio with Groq: a phrase spoken by Windows' voice, or your own file (`python test/test_transcribe_live.py my.ogg`) | 1 Groq request |
 | `test_price.py` | Price extraction on real product pages | Internet |
 | `test_links.py` | Product link extraction on category/search pages | Internet |
 | `test_search.py` | Product page search | Internet |
@@ -217,17 +227,20 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 | `503 UNAVAILABLE` / `504 DEADLINE_EXCEEDED` | Google is overloaded. The bot retries once, then falls back to the next model. |
 | `404 NOT_FOUND ... no longer available` | The model was retired. Pick another one from `python list_models.py`. |
 | The bot never answers you | `TELEGRAM_USER_ID` does not match your ID (see the console log). |
+| "I could not understand the audio: voice notes are not configured" | `GROQ_API_KEY` is missing in `.env`. |
+| "I could not understand the audio: the transcription service is busy or out of quota" | Groq's free tier limit was reached. Wait a minute and retry. |
+| The transcription is in the wrong language or garbled | Set `GROQ_STT_LANGUAGE` (for example `es`) or try `GROQ_STT_MODEL=whisper-large-v3`. |
 | Buttons say "I no longer have that answer" | The bot restarted since that answer was sent. |
 
 ## Git workflow
 
-`main` holds the stable version and `tests` is where changes are tried first. Changes are merged into `main` once they work.
+`main` holds the stable version and `dev` is where changes are tried first. Changes are merged into `main` once they work.
 
 ## Roadmap
 
 - Always-on hosting (cloud VM or a home computer) so price checks and alerts never pause.
 - A second interface on top of `core/` (a small authenticated API plus an installable web app), keeping Telegram for alerts.
-- Voice notes (Whisper on Groq).
+- Voice replies (text to speech) and a wake word on a computer, for an "Alexa-style" use.
 - Email and calendar summaries, with drafts that you approve.
 - Job search.
 - Pause a tracked product, target-price alerts.

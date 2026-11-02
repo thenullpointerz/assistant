@@ -31,10 +31,20 @@ from core.price_checks import (
     run_due_price_check,
     run_price_check,
 )
+from core.transcribe import TranscriptionError, transcribe
 from pricewatch import storage as pricewatch_storage
 
 # The assistant this interface talks to (tests can replace it).
 assistant = Assistant()
+
+# Voice notes: limits and the file extension to send to the transcription service.
+MAX_VOICE_SECONDS = 180  # Longer audio is refused (keeps requests small and quick).
+MAX_VOICE_BYTES = 20 * 1024 * 1024  # Telegram bots cannot download files above 20 MB.
+AUDIO_EXTENSIONS = {
+    "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a",
+    "audio/m4a": "m4a", "audio/wav": "wav", "audio/x-wav": "wav", "audio/webm": "webm",
+    "audio/flac": "flac",
+}
 
 # The two buttons shown under every answer. callback_data comes back to us on press.
 FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
@@ -64,6 +74,8 @@ NATURAL_EXAMPLES = [
     'Teach a recipe: "Cuando te pida el resumen del día, haz X, Y y Z. Guárdalo como receta"',
     'Use a recipe: just say its name, e.g. "resumen del día"',
     "Correct an answer: press the 👎 button and explain what was wrong",
+    # Voice
+    "Voice notes: send a voice note instead of typing (I show you what I understood first)",
     # Information
     'Weather: "¿Qué clima hace hoy en Madrid?"',
     'Web search: "Busca cuál es la última versión estable de Python"',
@@ -103,6 +115,12 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         photo_file = await message.photo[-1].get_file()
         image = bytes(await photo_file.download_as_bytearray())
 
+    await respond(update, context, text, image)
+
+
+async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, image: bytes | None = None) -> None:
+    """Sends a message (typed, spoken or with a photo) to the assistant and shows its answer."""
+    message = update.message
     try:
         result = await assistant.handle_message(update.effective_user.id, text, image)
     except AssistantBusy:
@@ -117,6 +135,47 @@ async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     answers[sent.message_id] = result.answer_id
     while len(answers) > MAX_TRACKED_ANSWERS:
         answers.pop(next(iter(answers)))  # Dicts keep insertion order: drop the oldest.
+
+
+def _seconds(duration) -> float:
+    """Audio duration in seconds (python-telegram-bot may give an int or a timedelta)."""
+    return duration.total_seconds() if hasattr(duration, "total_seconds") else float(duration or 0)
+
+
+async def voice_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handler: runs for every voice note and audio file."""
+    if not is_allowed(update):
+        user = update.effective_user
+        print(f"Ignored voice message from unauthorized user {user.id if user else 'unknown'}")
+        return
+
+    message = update.message
+    audio = message.voice or message.audio  # A recorded voice note, or an uploaded audio file.
+
+    if _seconds(audio.duration) > MAX_VOICE_SECONDS:
+        await message.reply_text(f"That audio is too long (limit: {MAX_VOICE_SECONDS // 60} minutes).")
+        return
+    if audio.file_size and audio.file_size > MAX_VOICE_BYTES:
+        await message.reply_text("That audio file is too big to download.")
+        return
+
+    mime_type = audio.mime_type or "audio/ogg"  # Telegram voice notes are OGG/Opus.
+    filename = "voice." + AUDIO_EXTENSIONS.get(mime_type, "ogg")
+    try:
+        telegram_file = await audio.get_file()
+        data = bytes(await telegram_file.download_as_bytearray())
+        text = await transcribe(data, filename, mime_type)
+    except TranscriptionError as error:
+        await message.reply_text(f"I could not understand the audio: {error}.")
+        return
+
+    if not text:
+        await message.reply_text("I could not hear any words in that audio.")
+        return
+
+    # Show what was understood, so transcription mistakes are easy to spot.
+    await message.reply_text(f"🎤 {text}")
+    await respond(update, context, text)  # From here on it is a normal message.
 
 
 async def feedback_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -299,6 +358,7 @@ def build_application():
     app.add_handler(CommandHandler("dellesson", dellesson_command))
     app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_reply))
     app.add_handler(CommandHandler("checkprices", checkprices_command))
     # Check prices periodically. first=60: first run one minute after startup.
     app.job_queue.run_repeating(price_check_job, interval=config.DUE_CHECK_MINUTES * 60, first=60)

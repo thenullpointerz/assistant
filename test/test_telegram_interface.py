@@ -4,6 +4,7 @@ import _setup  # noqa: F401  (adds the project root to sys.path)
 
 import asyncio
 import sys
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +25,7 @@ from core.assistant import (  # noqa: E402
     AssistantBusy,
     Reply,
 )
+from core.transcribe import TranscriptionError  # noqa: E402
 from interfaces import telegram_bot as tb  # noqa: E402
 
 failures = []
@@ -61,6 +63,23 @@ def make_context(args=None):
 def make_photo(data: bytes):
     file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(data)))
     return SimpleNamespace(get_file=AsyncMock(return_value=file))
+
+
+def make_voice(duration=5, file_size=1000, mime_type="audio/ogg", data=b"OGG-BYTES"):
+    file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(data)))
+    return SimpleNamespace(
+        duration=duration, file_size=file_size, mime_type=mime_type,
+        get_file=AsyncMock(return_value=file),
+    )
+
+
+def make_voice_update(user_id, voice=None, audio=None):
+    sent = SimpleNamespace(message_id=500)
+    message = SimpleNamespace(
+        text=None, caption=None, photo=[], voice=voice, audio=audio,
+        reply_text=AsyncMock(return_value=sent),
+    )
+    return SimpleNamespace(effective_user=SimpleNamespace(id=user_id), message=message, callback_query=None)
 
 
 def make_button_update(user_id, data, message_id=500):
@@ -146,6 +165,84 @@ for i in range(tb.MAX_TRACKED_ANSWERS + 5):
     u.message.reply_text = AsyncMock(return_value=SimpleNamespace(message_id=i))
     run(tb.reply(u, c))
 check("only the last answers keep working buttons", len(c.bot_data["answers"]) == tb.MAX_TRACKED_ANSWERS)
+
+# ---------- Voice notes ----------
+
+tb.transcribe = AsyncMock(return_value="hola mundo")
+
+
+def voice_texts(update) -> list[str]:
+    return [call.args[0] for call in update.message.reply_text.await_args_list]
+
+
+fake.messages.clear()
+voice = make_voice()
+u, c = make_voice_update(STRANGER, voice=voice), make_context()
+run(tb.voice_reply(u, c))
+check("a stranger's voice note is ignored", u.message.reply_text.await_count == 0
+      and tb.transcribe.await_count == 0 and voice.get_file.await_count == 0)
+
+u, c = make_voice_update(ME, voice=voice), make_context()
+run(tb.voice_reply(u, c))
+check("a voice note is downloaded and transcribed as OGG",
+      tb.transcribe.await_args.args == (b"OGG-BYTES", "voice.ogg", "audio/ogg"))
+check("the transcription is shown to the user first", voice_texts(u)[0] == "🎤 hola mundo")
+check("the transcribed text reaches the assistant like a typed message", fake.messages == [(ME, "hola mundo", None)])
+check("the answer comes with the 👍/👎 buttons and is linked for feedback",
+      voice_texts(u)[1] == "answer"
+      and u.message.reply_text.await_args.kwargs["reply_markup"] is tb.FEEDBACK_KEYBOARD
+      and c.bot_data["answers"] == {500: 7})
+
+u, c = make_voice_update(ME, audio=make_voice(mime_type="audio/mpeg", data=b"MP3")), make_context()
+run(tb.voice_reply(u, c))
+check("an uploaded mp3 keeps its format", tb.transcribe.await_args.args == (b"MP3", "voice.mp3", "audio/mpeg"))
+
+u, c = make_voice_update(ME, voice=make_voice(mime_type=None)), make_context()
+run(tb.voice_reply(u, c))
+check("a missing mime type defaults to OGG (Telegram voice notes)", tb.transcribe.await_args.args[1:] == ("voice.ogg", "audio/ogg"))
+
+u, c = make_voice_update(ME, voice=make_voice(duration=timedelta(seconds=7))), make_context()
+run(tb.voice_reply(u, c))
+check("a duration given as timedelta also works", voice_texts(u)[0] == "🎤 hola mundo")
+
+transcribe_calls = tb.transcribe.await_count
+u, c = make_voice_update(ME, voice=make_voice(duration=tb.MAX_VOICE_SECONDS + 1)), make_context()
+run(tb.voice_reply(u, c))
+check("audio just over the limit is refused", "too long" in last_text(u) and tb.transcribe.await_count == transcribe_calls)
+
+u, c = make_voice_update(ME, voice=make_voice(duration=timedelta(seconds=tb.MAX_VOICE_SECONDS + 60))), make_context()
+run(tb.voice_reply(u, c))
+check("a too-long timedelta duration is refused too", "too long" in last_text(u) and tb.transcribe.await_count == transcribe_calls)
+
+u, c = make_voice_update(ME, voice=make_voice(duration=tb.MAX_VOICE_SECONDS)), make_context()
+run(tb.voice_reply(u, c))
+check("audio exactly at the limit is accepted", tb.transcribe.await_count == transcribe_calls + 1)
+
+transcribe_calls = tb.transcribe.await_count
+u, c = make_voice_update(ME, voice=make_voice(file_size=tb.MAX_VOICE_BYTES + 1)), make_context()
+run(tb.voice_reply(u, c))
+check("a file too big to download is refused", "too big" in last_text(u) and tb.transcribe.await_count == transcribe_calls)
+
+fake.messages.clear()
+tb.transcribe = AsyncMock(side_effect=TranscriptionError("the transcription service is busy"))
+u, c = make_voice_update(ME, voice=make_voice()), make_context()
+run(tb.voice_reply(u, c))
+check("a transcription failure is explained to the user",
+      last_text(u) == "I could not understand the audio: the transcription service is busy.")
+check("and the assistant is not called", fake.messages == [])
+
+tb.transcribe = AsyncMock(return_value="")
+u, c = make_voice_update(ME, voice=make_voice()), make_context()
+run(tb.voice_reply(u, c))
+check("silence gives a clear message", last_text(u) == "I could not hear any words in that audio." and fake.messages == [])
+
+tb.transcribe = AsyncMock(return_value="hola mundo")
+fake.busy = True
+u, c = make_voice_update(ME, voice=make_voice()), make_context()
+run(tb.voice_reply(u, c))
+check("if Gemini is down the user still sees what was understood",
+      voice_texts(u) == ["🎤 hola mundo", "Gemini is overloaded right now. Try again in a minute."])
+fake.busy = False
 
 # ---------- Buttons ----------
 
@@ -312,6 +409,8 @@ check("every command is registered",
       commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "checkprices"})
 check("buttons and messages are registered",
       {type(h).__name__ for h in handlers} >= {"CallbackQueryHandler", "MessageHandler"})
+check("text/photo and voice/audio each have their message handler",
+      sum(type(h).__name__ == "MessageHandler" for h in handlers) == 2)
 check("the price check job is scheduled", [j.name for j in application.job_queue.jobs()] == ["price_check_job"])
 
 # ---------- Result ----------
