@@ -110,6 +110,12 @@ def check_all(only_id: int | None = None) -> list[dict]:
             results.append(result)
             continue
 
+        # Keep the stored title fresh. This also repairs titles saved by older versions
+        # (for example with leftover HTML) the next time the product is checked.
+        if info.title and info.title != watch["title"]:
+            storage.update_watch_title(watch["id"], info.title)
+            result["title"] = info.title
+
         # Read BEFORE saving the new price, so they describe the past.
         previous = storage.latest_price(watch["id"])
         reference = storage.reference_price(watch["id"], REFERENCE_DAYS)

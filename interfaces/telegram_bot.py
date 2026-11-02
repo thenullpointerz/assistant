@@ -34,6 +34,7 @@ from core.price_checks import (
 )
 from core.transcribe import TranscriptionError, transcribe
 from pricewatch import storage as pricewatch_storage
+from pricewatch.report import format_watch_list
 
 # The assistant this interface talks to (tests can replace it).
 assistant = Assistant()
@@ -65,6 +66,7 @@ COMMANDS = [
     ("delrecipe", "Delete one recipe by its id", "/delrecipe 2"),
     ("lessons", "List the lessons learned from your corrections", "/lessons"),
     ("dellesson", "Delete one lesson by its id", "/dellesson 4"),
+    ("tracked", "List the products you track, with their ids", "/tracked"),
     ("checkprices", "Check tracked prices now (optionally only one id)", "/checkprices 6"),
 ]
 
@@ -85,7 +87,7 @@ NATURAL_EXAMPLES = [
     'Compare prices once: "Compara el precio de la Nintendo Switch OLED en Walmart y Sam\'s Club"',
     'Prices from a photo: send a photo of a product with "Dame el precio en Walmart y Sam\'s"',
     'Track a price: "Vigila el precio de la Xbox Series S en Sam\'s Club"',
-    'See what you track: "¿Qué productos estoy vigilando?"',
+    'See what you track: "¿Qué productos estoy vigilando?" (or the exact list with /tracked)',
     'Stop tracking: "Deja de vigilar la Nintendo Switch"',
     "Price alerts are automatic: I check tracked prices periodically and message you when one drops",
 ]
@@ -313,6 +315,13 @@ async def price_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         print(f"Price check failed: {error!r}")
 
 
+async def tracked_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/tracked - lists your tracked products straight from the database (no AI involved)."""
+    if not is_allowed(update):
+        return
+    await update.message.reply_text(format_watch_list(update.effective_user.id)[:4000])
+
+
 async def checkprices_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/checkprices [id] - checks tracked prices now (all, or only product #id)."""
     if not is_allowed(update):
@@ -360,6 +369,7 @@ def build_application():
     app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_reply))
+    app.add_handler(CommandHandler("tracked", tracked_command))
     app.add_handler(CommandHandler("checkprices", checkprices_command))
     # Check prices periodically. first=60: first run one minute after startup.
     app.job_queue.run_repeating(price_check_job, interval=config.DUE_CHECK_MINUTES * 60, first=60)

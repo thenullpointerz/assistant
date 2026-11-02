@@ -186,6 +186,12 @@ def reference_price(watch_id: int, days: int = 30) -> float | None:
         return row["reference"]
 
 
+def update_watch_title(watch_id: int, title: str) -> None:
+    """Replaces the stored title of a watch (stores sometimes fix or change it)."""
+    with closing(_connect()) as conn, conn:
+        conn.execute("UPDATE watches SET title = ? WHERE id = ?", (title, watch_id))
+
+
 def delete_state(key: str) -> None:
     """Removes a persistent value (does nothing if it does not exist)."""
     with closing(_connect()) as conn, conn:

@@ -18,6 +18,12 @@ memory.DB_PATH = Path("memory") / "test_telegram.db"
 memory.DB_PATH.unlink(missing_ok=True)
 memory.init_db()
 
+from pricewatch import storage as pw_storage  # noqa: E402
+
+pw_storage.DB_PATH = Path("memory") / "test_telegram_pricewatch.db"  # Same for the price database.
+pw_storage.DB_PATH.unlink(missing_ok=True)
+pw_storage.init_db()
+
 from core.assistant import (  # noqa: E402
     RATE_NEEDS_CORRECTION,
     RATE_RECORDED,
@@ -334,6 +340,26 @@ text = last_text(u)
 check("/help lists every command", all(f"/{name}" in text for name, _, _ in tb.COMMANDS))
 check("/help lists every natural-language example", all(example in text for example in tb.NATURAL_EXAMPLES))
 
+# ---------- /tracked (straight from the database, no AI) ----------
+
+u, _ = command(tb.tracked_command)
+check("/tracked when nothing is tracked", last_text(u) == "You are not tracking any product yet.")
+
+first = pw_storage.add_watch(ME, "https://shop/a", "Product A")
+second = pw_storage.add_watch(ME, "https://shop/b", "Product B 10.9 kg")
+pw_storage.delete_watch(ME, first)  # Ids are never reused: the survivor is not "#1".
+pw_storage.record_price(second, 3345.0, "MXN")
+pw_storage.add_watch(STRANGER, "https://shop/other", "Somebody else's product")
+
+u, _ = command(tb.tracked_command)
+shown = last_text(u)
+check("/tracked shows the real id, not a 1..n position",
+      second != 1 and shown.startswith(f"#{second} Product B 10.9 kg - 3,345.00 MXN"))
+check("/tracked shows the product link", "https://shop/b" in shown)
+check("/tracked never shows other users' products", "Somebody else" not in shown)
+u, _ = command(tb.tracked_command, STRANGER)
+check("/tracked ignores strangers", u.message.reply_text.await_count == 0)
+
 # ---------- Price checks ----------
 
 drop = {
@@ -406,7 +432,7 @@ tb.config.TELEGRAM_TOKEN = original_token
 handlers = application.handlers[0]
 commands = {cmd for h in handlers if type(h).__name__ == "CommandHandler" for cmd in h.commands}
 check("every command is registered",
-      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "checkprices"})
+      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices"})
 check("buttons and messages are registered",
       {type(h).__name__ for h in handlers} >= {"CallbackQueryHandler", "MessageHandler"})
 check("text/photo and voice/audio each have their message handler",

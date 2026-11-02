@@ -10,6 +10,7 @@ from pricewatch import storage
 from pricewatch.extract import PriceNotFound, extract_price
 from pricewatch.fetch import FetchError
 from pricewatch.links import list_product_links
+from pricewatch.report import format_watch_list
 from pricewatch.search import SearchError, find_candidates
 
 # Who is talking to the assistant right now. bot.py sets it before calling
@@ -134,23 +135,16 @@ def track_product(url: str, product: str, store: str = "") -> str:
 def list_tracked_products() -> str:
     """Lists the products the user is tracking, with their latest price.
 
-    Use this when the user asks what they are tracking or watching.
+    Use this when the user asks what they are tracking or watching. Show the
+    result as it is: keep every #id and every title exactly as returned (the
+    user needs the id for /checkprices and to stop tracking), do not renumber
+    the list and do not add details such as a size that are not in the title.
     """
     user_id = current_user_id.get()
     if not user_id:
         return "No user context."
-    watches = storage.list_watches(user_id)
-    if not watches:
-        return "You are not tracking any product yet."
-    lines = []
-    for watch in watches:
-        last = storage.latest_price(watch["id"])
-        price = (
-            f"{last['price']:,.2f} {last['currency']} on {last['checked_at'][:10]}"
-            if last else "no price yet"
-        )
-        lines.append(f"#{watch['id']} {watch['title']} - {price}\n   {watch['url']}")
-    return "\n".join(lines)
+    return format_watch_list(user_id)
+
 
 def stop_tracking(watch_id: int) -> str:
     """Stops tracking a product and PERMANENTLY deletes its saved price history.

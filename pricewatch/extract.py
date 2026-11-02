@@ -8,6 +8,7 @@ Google). Reading it is free, exact and needs no AI.
 import json
 import re
 from dataclasses import dataclass
+from html import unescape
 
 from pricewatch.fetch import fetch_html
 
@@ -25,12 +26,40 @@ CURRENCY_TAG = re.compile(
 OG_TITLE = re.compile(
     r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', re.IGNORECASE
 )
+H1 = re.compile(r"<h1[^>]*>(.*?)</h1>", re.IGNORECASE | re.DOTALL)
+TITLE_TAG = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
 def _attr(tag: str, name: str) -> str | None:
     """Value of an HTML attribute inside a tag string, or None."""
     match = re.search(rf'\b{name}=["\']([^"\']*)["\']', tag, re.IGNORECASE)
     return match.group(1) if match else None
+
+
+def _clean_text(text: str) -> str:
+    """Turns a title scraped from HTML into plain text.
+
+    Some stores publish titles with escaped markup, e.g. "&lt;p&gt;Name&lt;/p&gt;".
+    Unescape, drop any tags, unescape what the tags hid (&#039;) and tidy the spaces.
+    """
+    text = unescape(text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return " ".join(unescape(text).split())
+
+
+def _page_title(html: str) -> str:
+    """The best product name on the page: og:title, then the <h1> heading, then <title>.
+
+    The <h1> is usually the full product name (with size or weight), and some
+    stores publish a wrong <title>, so it comes before it.
+    """
+    for pattern in (OG_TITLE, H1, TITLE_TAG):
+        match = pattern.search(html)
+        if match:
+            title = _clean_text(match.group(1))
+            if title:
+                return title
+    return ""
 
 
 def _read_microdata(url: str, html: str) -> "PriceInfo | None":
@@ -50,10 +79,7 @@ def _read_microdata(url: str, html: str) -> "PriceInfo | None":
     currency_tag = CURRENCY_TAG.search(html)
     currency = (_attr(currency_tag.group(0), "content") or "") if currency_tag else ""
 
-    title_match = OG_TITLE.search(html) or re.search(r"<title>(.*?)</title>", html, re.I | re.S)
-    title = title_match.group(1).strip() if title_match else ""
-
-    return PriceInfo(title=title, price=price, currency=currency, in_stock=None, url=url)
+    return PriceInfo(title=_page_title(html), price=price, currency=currency, in_stock=None, url=url)
 
 class PriceNotFound(Exception):
     """Raised when the page has no readable price."""
@@ -112,7 +138,7 @@ def extract_price(url: str) -> PriceInfo:
                 continue
             price, currency, availability = offer
             return PriceInfo(
-                title=str(product.get("name", "")).strip(),
+                title=_clean_text(str(product.get("name", ""))),
                 price=price,
                 currency=currency,
                 in_stock=("InStock" in availability) if availability else None,

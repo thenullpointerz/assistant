@@ -69,6 +69,7 @@ assistant/
 │   ├── links.py           Lists product links on a category/search page
 │   ├── search.py          Finds candidate product pages on the web
 │   ├── storage.py         SQLite: watches, price readings, small persistent state
+│   ├── report.py          Plain-text list of tracked products (shared by the tool and /tracked)
 │   ├── check.py           Reads current prices and decides when to alert
 │   └── __main__.py        CLI: python -m pricewatch check
 ├── test/                Manual test scripts and helpers (see "Test scripts")
@@ -139,6 +140,7 @@ Model names and free-tier limits change often. Run `python list_models.py` to se
 | `/delrecipe <id>` | Delete a recipe | `/delrecipe 2` |
 | `/lessons` | Lessons learned from corrections | `/lessons` |
 | `/dellesson <id>` | Delete a lesson | `/dellesson 4` |
+| `/tracked` | Lists your tracked products with their real ids, titles and latest prices, straight from the database (no AI, so it is always exact) | `/tracked` |
 | `/checkprices [id]` | Check tracked prices now (all, or only one) | `/checkprices 6` |
 
 Typing `/` in Telegram shows the same list as an autocomplete menu. Commands are defined once, in `COMMANDS` in `bot.py`.
@@ -173,6 +175,7 @@ There are two ways to ask for a price. A **one-time lookup or comparison** reads
 - **History starts when tracking starts.** Earlier prices are not available from the stores.
 - **Only stores that publish structured prices work.** Walmart México, Sam's Club México and Petco México were verified. Mercado Libre redirects automated requests to a verification page, and Amazon pages mix several prices without a standard marker, so the assistant gives links instead of prices there.
 - **Checks only happen while the bot is running.** Drops that happen and revert while it is off are not seen.
+- **Store URLs and page titles can be wrong.** Some stores publish a misleading `<title>` or URL slug (Petco México's slug said "3.8 kg" for a 10.9 kg bag, and one `<title>` came from its Chilean site). The title shown comes from the page's own product heading, cleaned of markup, and every check refreshes it. Check the weight or size in the title before trusting a tracked product.
 - A single wrongly read, very high price becomes the reference for 30 days and can hide real drops. Alerts include the product link so you can verify.
 
 ## Data and privacy
@@ -197,7 +200,7 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
-Before merging a change into `main`, run the six offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
+Before merging a change into `main`, run the eight offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_extract.py`, `test_price_tools.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
 
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
@@ -205,6 +208,8 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 |---|---|---|
 | `test_storage.py` | Price storage and period summaries, with fake data | Offline, throwaway DB |
 | `test_alerts.py` | Alert rules replayed day by day | Offline, throwaway DB |
+| `test_extract.py` | Price and title extraction on fake pages (JSON-LD, Microdata, escaped or wrong titles) and checks repairing stored titles | Offline, throwaway DB |
+| `test_price_tools.py` | The price tools the model calls: real ids in listings, one-time lookups never track, per-user isolation, the "quote ids and titles exactly" rules | Offline, throwaway DB |
 | `test_schedule.py` | The fixed daily check times: time parsing, midnight and month boundaries, a single catch-up after downtime, failed runs retried, bad config rejected | Offline, throwaway DB |
 | `test_core.py` | The brain with a fake Gemini: history, memory in the prompt, photos, 👍/👎 and corrections, failures, per-user sessions, limits | Offline, throwaway DB |
 | `test_transcribe.py` | The speech-to-text client with a fake Groq: request format, language hint, quota and network errors, key never leaked | Offline |
