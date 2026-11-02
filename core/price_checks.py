@@ -8,7 +8,24 @@ The checks are independent of any interface. Sending the alert to the user
 import asyncio
 
 from core import config
-from pricewatch.check import REFERENCE_DAYS, check_all, is_check_due, mark_checked
+from pricewatch.check import (
+    REFERENCE_DAYS,
+    check_all,
+    is_check_due,
+    mark_checked,
+    parse_check_times,
+)
+
+# The daily check times, validated at startup so a typo in .env fails right away.
+try:
+    CHECK_TIMES = parse_check_times(config.PRICE_CHECK_TIMES)
+except ValueError as error:
+    raise SystemExit(f"Invalid PRICE_CHECK_TIMES in .env: {error}") from None
+
+
+def schedule_text() -> str:
+    """The check times as text, e.g. "00:15, 09:00, 12:30"."""
+    return ", ".join(t.strftime("%H:%M") for t in CHECK_TIMES)
 
 
 async def run_price_check(only_id: int | None = None) -> list[dict]:
@@ -25,11 +42,11 @@ async def run_price_check(only_id: int | None = None) -> list[dict]:
 
 
 async def run_due_price_check() -> list[dict] | None:
-    """Runs a full check only if PRICE_CHECK_HOURS passed since the last one.
+    """Runs a full check only if a scheduled time has passed since the last one.
 
     Returns None when no check was due.
     """
-    if not is_check_due(config.PRICE_CHECK_HOURS):
+    if not is_check_due(CHECK_TIMES):
         return None  # Not yet: nothing to do.
     print("[price check] due, running scheduled check")
     return await run_price_check()

@@ -5,6 +5,7 @@ detects price drops. It does not need Telegram or Gemini.
 
 import time
 from datetime import datetime, timedelta, timezone
+from datetime import time as day_time  # A clock time such as 09:00 (not the `time` module).
 
 from pricewatch import storage
 from pricewatch.extract import PriceNotFound, extract_price
@@ -16,13 +17,49 @@ REFERENCE_DAYS = 30  # The reference price is the highest price of the last N da
 LAST_CHECK_KEY = "last_full_check"
 
 
-def is_check_due(interval_hours: float) -> bool:
-    """True if no full check has run yet, or the last one is older than the interval."""
+def parse_check_times(text: str) -> list[day_time]:
+    """Parses "00:15, 09:00,12:30" into sorted, unique times of day (24-hour clock).
+
+    Raises ValueError with a readable message if an entry is not HH:MM.
+    """
+    times = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            hour, minute = part.split(":")
+            times.add(day_time(int(hour), int(minute)))
+        except ValueError:
+            raise ValueError(f"{part!r} is not a time in HH:MM format (24-hour clock)") from None
+    if not times:
+        raise ValueError("no check times given (use HH:MM, separated by commas)")
+    return sorted(times)
+
+
+def last_scheduled_time(times: list[day_time], now: datetime) -> datetime:
+    """The most recent scheduled moment at or before `now` (both in local time)."""
+    candidates = [
+        datetime.combine(now.date() - timedelta(days=days_ago), t)
+        for days_ago in (0, 1)  # Today's times and yesterday's: one of them is always in the past.
+        for t in times
+    ]
+    return max(moment for moment in candidates if moment <= now)
+
+
+def is_check_due(times: list[day_time], now: datetime | None = None) -> bool:
+    """True if a scheduled check time has passed since the last full check.
+
+    `times` are local clock times. After downtime it is due once (a single
+    catch-up), not once per missed time. `now` is only passed in tests.
+    """
+    now = now or datetime.now()
     last = storage.get_state(LAST_CHECK_KEY)
     if last is None:
-        return True
-    elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last)
-    return elapsed >= timedelta(hours=interval_hours)
+        return True  # No full check has ever run.
+    # The stored time is UTC with an offset: convert it to local time to compare.
+    last_check = datetime.fromisoformat(last).astimezone().replace(tzinfo=None)
+    return last_check < last_scheduled_time(times, now)
 
 
 def mark_checked() -> None:

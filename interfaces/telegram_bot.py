@@ -30,6 +30,7 @@ from core.price_checks import (
     format_drop_alert,
     run_due_price_check,
     run_price_check,
+    schedule_text,
 )
 from core.transcribe import TranscriptionError, transcribe
 from pricewatch import storage as pricewatch_storage
@@ -362,6 +363,7 @@ def build_application():
     app.add_handler(CommandHandler("checkprices", checkprices_command))
     # Check prices periodically. first=60: first run one minute after startup.
     app.job_queue.run_repeating(price_check_job, interval=config.DUE_CHECK_MINUTES * 60, first=60)
+    print(f"Price checks at (local time): {schedule_text()}")  # So the schedule is visible at startup.
     return app
 
 

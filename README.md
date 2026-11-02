@@ -121,8 +121,8 @@ The bot ignores everyone except `TELEGRAM_USER_ID`. If you do not know your ID, 
 | `GROQ_API_KEY` | no | Groq API key. Needed only for voice notes. |
 | `GROQ_STT_MODEL` | no | Whisper model on Groq. Default `whisper-large-v3-turbo`. |
 | `GROQ_STT_LANGUAGE` | no | Language hint for Whisper (`es`, `en`...). Default: detect it. |
-| `PRICE_CHECK_HOURS` | no | Hours between price checks. Default `24`. |
-| `DUE_CHECK_MINUTES` | no | How often the bot asks "is a check due?". Default `15`. |
+| `PRICE_CHECK_TIMES` | no | Times of day for the price checks, `HH:MM` on a 24-hour clock, comma-separated, in the computer's time zone. Default `00:15,09:00,12:30`. |
+| `DUE_CHECK_MINUTES` | no | How often the bot asks "is a check due?". A check starts at most this late. Default `5`. |
 
 Model names and free-tier limits change often. Run `python list_models.py` to see what your key can use, and check your limits at <https://ai.dev/rate-limit>.
 
@@ -161,7 +161,7 @@ There are two ways to ask for a price. A **one-time lookup or comparison** reads
 
 1. The model finds the product page: it searches the web, and if it lands on a category page it lists the products on it and picks the exact one.
 2. The price is read **from the page's structured data** (JSON-LD, then Microdata), which is exact and does not use Gemini.
-3. Each reading is saved with its date. Checks run every `PRICE_CHECK_HOURS` (default 24) while the bot is running. The time of the last full check is persisted, so restarting the bot does not trigger extra checks, and a bot that was off for more than the interval checks right after it starts.
+3. Each reading is saved with its date. While the bot is running, checks happen at fixed times of day (`PRICE_CHECK_TIMES`, default 00:15, 09:00 and 12:30: just after midnight, when many sales start, mid-morning and just after noon). The time of the last full check is persisted: restarting the bot never triggers extra checks, and if it was off at one of the times it catches up with a single check on startup.
 4. **Alert rule**: you get a Telegram message when the price is at least `MIN_DROP_PERCENT` below the **highest price of the last `REFERENCE_DAYS` days** (both constants live in `pricewatch/check.py`; defaults 5 % and 30 days). Slow, gradual drops are caught too. You are alerted once per drop, and again only if the price falls a further `MIN_DROP_PERCENT`, or recovers and drops again.
 
 `/checkprices` runs a check immediately. With an id it checks a single product and does not reset the periodic schedule.
@@ -197,7 +197,7 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
-Before merging a change into `main`, run the five offline scripts (`test_storage.py`, `test_alerts.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
+Before merging a change into `main`, run the six offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`). They need no internet or API quota and finish in seconds.
 
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
@@ -205,6 +205,7 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 |---|---|---|
 | `test_storage.py` | Price storage and period summaries, with fake data | Offline, throwaway DB |
 | `test_alerts.py` | Alert rules replayed day by day | Offline, throwaway DB |
+| `test_schedule.py` | The fixed daily check times: time parsing, midnight and month boundaries, a single catch-up after downtime, failed runs retried, bad config rejected | Offline, throwaway DB |
 | `test_core.py` | The brain with a fake Gemini: history, memory in the prompt, photos, 👍/👎 and corrections, failures, per-user sessions, limits | Offline, throwaway DB |
 | `test_transcribe.py` | The speech-to-text client with a fake Groq: request format, language hint, quota and network errors, key never leaked | Offline |
 | `test_telegram_interface.py` | Telegram handlers with fake updates: access control, messages, photos, voice notes, buttons, every command, price alerts, startup wiring | Offline, throwaway DB |

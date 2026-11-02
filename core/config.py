@@ -36,8 +36,11 @@ GROQ_STT_LANGUAGE = os.environ.get("GROQ_STT_LANGUAGE", "")
 
 # ---------- Price tracking ----------
 
-# How often the tracked prices are checked (hours).
-PRICE_CHECK_HOURS = float(os.environ.get("PRICE_CHECK_HOURS", "24"))
+# Times of day when tracked prices are checked: HH:MM on a 24-hour clock, separated
+# by commas, in this computer's time zone. If the bot was off at one of those times
+# it catches up once on startup. Default: just after midnight (when many sales start),
+# mid-morning, and just after noon.
+PRICE_CHECK_TIMES = os.environ.get("PRICE_CHECK_TIMES", "00:15,09:00,12:30")
 
 # ---------- Telegram interface ----------
 # Read here so all settings live in one place, but only the Telegram interface
@@ -49,5 +52,6 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 ALLOWED_USER_ID = int(os.environ.get("TELEGRAM_USER_ID", "0"))
 
 # How often the Telegram bot asks "is a price check due?" (minutes). The question
-# is cheap (one database read); the real check only runs when PRICE_CHECK_HOURS passed.
-DUE_CHECK_MINUTES = float(os.environ.get("DUE_CHECK_MINUTES", "15"))
+# is cheap (one database read); the real check only runs after a PRICE_CHECK_TIMES
+# time has passed, so a check starts at most this many minutes after its time.
+DUE_CHECK_MINUTES = float(os.environ.get("DUE_CHECK_MINUTES", "5"))
