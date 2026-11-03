@@ -30,6 +30,13 @@ from tools.prices import (
     track_product,
 )
 from tools.read_webpage import read_webpage
+from tools.gym import (
+    get_gym_history,
+    get_gym_progress,
+    list_gym_exercises,
+    log_workout,
+    rename_gym_exercise,
+)
 from tools.location import set_my_city
 from tools.weather import get_weather
 from tools.web_search import search_web
@@ -47,6 +54,7 @@ TOOLS = [
     save_recipe, save_lesson,
     list_calendar_events, create_calendar_event,
     set_my_city,
+    log_workout, get_gym_history, get_gym_progress, list_gym_exercises, rename_gym_exercise,
 ]
 
 # Outcomes of Assistant.rate().

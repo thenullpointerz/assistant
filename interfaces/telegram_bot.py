@@ -29,7 +29,7 @@ from core.assistant import (
     Assistant,
     AssistantBusy,
 )
-from core import briefing, location
+from core import briefing, gym, location
 from core.cards import format_calendar_card
 from core.price_checks import (
     format_check_summary,
@@ -75,6 +75,9 @@ COMMANDS = [
     ("checkprices", "Check tracked prices now (optionally only one id)", "/checkprices 6"),
     ("untrack", "Stop tracking a product by its id", "/untrack 5"),
     ("agenda", "Your calendar for today and tomorrow (or the next N days)", "/agenda 7"),
+    ("gym", "Your workout log: the last entry of every exercise, or one exercise's history", "/gym press banca"),
+    ("progress", "How your workouts are evolving (all exercises, or one)", "/progress press banca"),
+    ("gymdel", "Delete one workout entry by its id", "/gymdel 12"),
     ("city", "Tell me which city you are in (or see it, or reset it)", "/city Guadalajara"),
     ("summary", "The morning summary, right now", "/summary"),
     ("status", "What is configured and working", "/status"),
@@ -100,6 +103,9 @@ NATURAL_EXAMPLES = [
     'Track a price: "Vigila el precio de la Xbox Series S en Sam\'s Club"',
     'See what you track: "¿Qué productos estoy vigilando?" (or the exact list with /tracked)',
     'Stop tracking: "Deja de vigilar la Nintendo Switch"',
+    'Log a workout: "Hoy hice press de banca, 3 series de 8 con 40 libras"',
+    'Ask your log: "¿Qué peso usé la última vez en press de banca?" (or the exact list with /gym)',
+    'See your progress: "¿Cómo voy en press de banca?" or "mi progreso" (or with /progress)',
     "Price alerts are automatic: I check tracked prices periodically and message you when one drops",
 ]
 
@@ -417,6 +423,35 @@ async def agenda_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
 
 
+async def gym_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gym [exercise] - the last entry of every exercise, or the history of one (no AI for the data)."""
+    if not is_allowed(update):
+        return
+    name = " ".join(context.args or [])
+    text = gym.format_history(name) if name else gym.format_overview()
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/progress [exercise] - your evolution in one exercise or in all of them (computed by code)."""
+    if not is_allowed(update):
+        return
+    name = " ".join(context.args or [])
+    text = gym.format_progress(name) if name else gym.format_progress_overview()
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def gymdel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gymdel <id> - deletes one workout entry (the model has no tool to delete)."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /gymdel <id>  (see the ids with /gym <exercise>)")
+        return
+    text = gym.delete_entry(int(context.args[0]))
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
 async def city_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/city [name | reset] - shows, sets or forgets the city you are in (used for the weather)."""
     if not is_allowed(update):
@@ -524,6 +559,9 @@ def build_application():
     app.add_handler(CommandHandler("untrack", untrack_command))
     app.add_handler(CommandHandler("agenda", agenda_command))
     app.add_handler(CommandHandler("city", city_command))
+    app.add_handler(CommandHandler("gym", gym_command))
+    app.add_handler(CommandHandler("progress", progress_command))
+    app.add_handler(CommandHandler("gymdel", gymdel_command))
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("status", status_command))
     # Check prices periodically. first=60: first run one minute after startup.

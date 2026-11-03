@@ -42,6 +42,19 @@ def init_db() -> None:
                 rule TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS gym_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exercise TEXT NOT NULL,      -- The name as the user first wrote it.
+                exercise_key TEXT NOT NULL,  -- A normalized form, so "press banca" and "Press de banca" match.
+                done_on TEXT NOT NULL,       -- YYYY-MM-DD
+                sets INTEGER NOT NULL,
+                reps INTEGER,                -- NULL when not given.
+                weight REAL,                 -- NULL for bodyweight or when not given.
+                unit TEXT,                   -- "lb" or "kg" (as the user said it; never converted).
+                notes TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS gym_by_exercise ON gym_entries (exercise_key, done_on, id);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -55,6 +68,85 @@ def init_db() -> None:
             );
             """
         )
+
+
+# ---------- gym log ----------
+
+GYM_COLUMNS = "id, exercise, exercise_key, done_on, sets, reps, weight, unit, notes"
+
+
+def _gym_rows(rows) -> list[dict]:
+    names = GYM_COLUMNS.split(", ")
+    return [dict(zip(names, row)) for row in rows]
+
+
+def add_gym_entry(exercise: str, exercise_key: str, done_on: str, sets: int, reps: int | None,
+                  weight: float | None, unit: str | None, notes: str = "") -> int:
+    """Stores one workout entry and returns its id."""
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO gym_entries (exercise, exercise_key, done_on, sets, reps, weight, unit, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (exercise, exercise_key, done_on, sets, reps, weight, unit, notes),
+        )
+        return cursor.lastrowid
+
+
+def gym_entries(exercise_key: str | None = None, limit: int = 10) -> list[dict]:
+    """The newest entries first: of one exercise, or of all of them."""
+    query = f"SELECT {GYM_COLUMNS} FROM gym_entries"
+    params: list = []
+    if exercise_key is not None:
+        query += " WHERE exercise_key = ?"
+        params.append(exercise_key)
+    query += " ORDER BY done_on DESC, id DESC LIMIT ?"
+    params.append(limit)
+    with closing(_connect()) as conn:
+        return _gym_rows(conn.execute(query, params).fetchall())
+
+
+def gym_exercises() -> list[dict]:
+    """Every exercise with its newest entry, most recently done first."""
+    with closing(_connect()) as conn:
+        # The newest entry of each exercise by date (a backdated entry is not the latest).
+        rows = conn.execute(
+            f"SELECT {GYM_COLUMNS} FROM gym_entries g WHERE NOT EXISTS ("
+            "SELECT 1 FROM gym_entries h WHERE h.exercise_key = g.exercise_key "
+            "AND (h.done_on > g.done_on OR (h.done_on = g.done_on AND h.id > g.id))) "
+            "ORDER BY done_on DESC, id DESC"
+        ).fetchall()
+        return _gym_rows(rows)
+
+
+def gym_entry_age(entry_id: int) -> int | None:
+    """Seconds since an entry was saved (None if there is no such entry)."""
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT strftime('%s', 'now') - strftime('%s', created_at) FROM gym_entries WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+
+def delete_gym_entry(entry_id: int) -> dict | None:
+    """Deletes one entry. Returns it (so it can be shown) or None if there is no such id."""
+    with closing(_connect()) as conn, conn:
+        rows = conn.execute(f"SELECT {GYM_COLUMNS} FROM gym_entries WHERE id = ?", (entry_id,)).fetchall()
+        if not rows:
+            return None
+        conn.execute("DELETE FROM gym_entries WHERE id = ?", (entry_id,))
+        return _gym_rows(rows)[0]
+
+
+def rename_gym_exercise(old_key: str, new_name: str, new_key: str) -> int:
+    """Gives all the entries of an exercise another name (merging them into it if it exists)."""
+    with closing(_connect()) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE gym_entries SET exercise = ?, exercise_key = ? WHERE exercise_key = ?",
+            (new_name, new_key, old_key),
+        )
+        conn.execute("UPDATE gym_entries SET exercise = ? WHERE exercise_key = ?", (new_name, new_key))
+        return cursor.rowcount
 
 
 # ---------- facts ----------

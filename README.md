@@ -18,6 +18,7 @@ A personal AI assistant that lives in Telegram. It runs on free tools only (Gemi
 - **Voice notes**: speak instead of typing. The audio is transcribed with Whisper (Groq), shown back to you, and then handled like any typed message.
 - **Google Calendar**, by voice or text and in any language: read your agenda and add events with notes and reminders ("dentist on the 27th from 1 to 3 pm, remind me 3 days before"). Events are created right away and shown in a confirmation card with an ↩ Undo button.
 - **Installable web app** (`python -m web`): the same assistant in your browser or as an app on your phone or PC. Type or tap the microphone and talk (it hears you with Whisper and can read the answers aloud), attach photos, rate answers with 👍/👎, and undo calendar events from their cards. See "Web app".
+- **Gym log**: tell it what you did ("hoy hice press de banca, 3 series de 8 con 40 libras") and ask later ("¿qué peso usé la última vez?", "¿cuántas series hice?"). Entries are stored with their date in a real table, so you also get the history and your heaviest weight per exercise. Ask "¿cómo voy en press de banca?" or "mi progreso" and you get the evolution (weight change in %, heaviest weight, volume this month against the month before, days since the last time), calculated by code. Different spellings of an exercise are matched, units (lb or kg) are kept as you said them, and every number you see comes from the database, not from the model.
 - **Morning summary**: every day at a set time it sends your agenda (today, tomorrow and what is coming up, with a 🔔 when an event's reminder time has arrived), the weather and the price changes since yesterday. The data is assembled by code, so it is exact; Gemini then only rewrites the words in the language you speak (a few small requests, and if it fails you get the English text).
 - **Price tracking** (`pricewatch`): history per product, periodic checks, and a Telegram alert when a price drops.
 
@@ -59,6 +60,7 @@ assistant/
 │   ├── price_checks.py    Periodic price checks and the text of their alerts
 │   ├── briefing.py        Agenda, morning summary, status and untrack texts (built by code, no AI)
 │   ├── localize.py        Puts the texts built by code into the language you speak (any language, nothing to configure)
+│   ├── gym.py             The workout log: names, units, dates, history, texts
 │   ├── location.py        The city you told the assistant you are in (saved with its coordinates)
 │   ├── transcribe.py      Speech to text (Whisper on Groq)
 │   └── cards.py           Cards that tools leave for the user (a created event with Undo)
@@ -77,6 +79,7 @@ assistant/
 │   ├── prices.py          Price tools (thin wrappers around pricewatch)
 │   ├── learning.py        remember, save_recipe, save_lesson
 │   ├── calendar_tools.py  list_calendar_events, create_calendar_event
+│   ├── gym.py             log_workout, get_gym_history, list_gym_exercises, rename_gym_exercise
 │   └── location.py        set_my_city
 ├── integrations/calendar/ The calendar behind one interface, so the service can be swapped
 │   ├── base.py            What any calendar must offer (time zone, list, create, delete)
@@ -173,6 +176,9 @@ Model names and free-tier limits change often. Run `python list_models.py` to se
 | `/checkprices [id]` | Check tracked prices now (all, or only one) | `/checkprices 6` |
 | `/untrack <id>` | Stop tracking a product by its id (see ids with `/tracked`) | `/untrack 5` |
 | `/agenda [days]` | Your calendar for today and tomorrow, or the next N days (max 14), straight from the calendar | `/agenda 7` |
+| `/gym [exercise]` | Your workout log: the last entry of every exercise, or the history of one (with ids) | `/gym press banca` |
+| `/progress [exercise]` | How your workouts evolve: for one exercise the weight change in %, heaviest, volume this month vs the month before; for all of them up/down/equal marks and the ones you left for weeks | `/progress press banca` |
+| `/gymdel <id>` | Delete one workout entry by its id (the model has no tool to delete) | `/gymdel 12` |
 | `/city [name]` | Tell it which city you are in (it looks the place up and saves it); alone it shows the city in use; `/city reset` forgets it. You can also just say "I'm in Guadalajara" | `/city Guadalajara` |
 | `/summary` | The morning summary right now | `/summary` |
 | `/status` | What is configured and working (never shows keys) | `/status` |
@@ -190,6 +196,7 @@ Typing `/` in Telegram shows the same list as an autocomplete menu. Commands are
 - List or stop tracking: "What am I tracking?", "Stop tracking the Nintendo Switch".
 - Send a photo of a product and ask for its price in some stores.
 - Send a voice note (or an audio file, up to 3 minutes) instead of typing. The bot first shows what it understood (`🎤 ...`) so you can spot mistakes.
+- Log a workout, by voice or text: "Today I did bench press, 3 sets of 8 with 40 lb". Ask later: "What weight did I use in bench press last time?", "How many sets did I do?".
 - Calendar, by voice or text: "What do I have tomorrow?", "Add the dentist on November 27th from 1 to 3 pm, I have to bring the insurance card, remind me 3 days before".
 - Correct an answer: press 👎 and explain what was wrong.
 
@@ -310,7 +317,7 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
-Before merging a change into `main`, run the fourteen offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_extract.py`, `test_price_tools.py`, `test_calendar_client.py`, `test_calendar_tools.py`, `test_core.py`, `test_transcribe.py`, `test_briefing.py`, `test_location.py`, `test_web_auth.py`, `test_web_api.py`, `test_telegram_interface.py`) and, if you have Node installed, `node test/test_apps_script.js` and `node test/test_web_helpers.js`. They need no internet or API quota and finish in seconds.
+Before merging a change into `main`, run the fifteen offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_extract.py`, `test_price_tools.py`, `test_calendar_client.py`, `test_calendar_tools.py`, `test_core.py`, `test_transcribe.py`, `test_briefing.py`, `test_location.py`, `test_gym.py`, `test_web_auth.py`, `test_web_api.py`, `test_telegram_interface.py`) and, if you have Node installed, `node test/test_apps_script.js` and `node test/test_web_helpers.js`. They need no internet or API quota and finish in seconds.
 
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
@@ -327,6 +334,7 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 | `test_apps_script.js` | The real `apps_script/Code.gs` run in Node against a fake Google Calendar: secret check, validations, the delete protection | Offline, needs Node (`node test/test_apps_script.js`) |
 | `test_calendar_live.py` | Your real calendar end to end: reads it, creates and deletes one test event, checks reminders and the delete protection | Your Apps Script, 1 test event |
 | `test_transcribe.py` | The speech-to-text client with a fake Groq: request format, language hint, quota and network errors, key never leaked | Offline |
+| `test_gym.py` | The workout log: name matching, units, dates, the example from the README, history and heaviest weight, repeated calls, renaming, deleting | Offline, throwaway DB |
 | `test_location.py` | The saved city: lookup and refusals, damaged values, the model's `set_my_city` tool, the line in the prompt | Offline, throwaway DB |
 | `test_briefing.py` | Agenda, morning summary (calendar, bell for reminders, weather, price changes, failures of each part), when the summary is due, status, `/untrack` | Offline, throwaway DB |
 | `test_web_auth.py` | One-time sign-in codes and sessions: single use, expiry, only hashes stored, sign-out | Offline, throwaway DB |

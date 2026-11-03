@@ -21,7 +21,7 @@ INSTRUCTIONS = (
     "You translate short status messages. Rewrite the WHOLE message, every line, in the language of "
     "the user's latest message. Only if that message itself asks for a language (for example 'in "
     "German'), use that language. If the message is already in that language, return it unchanged. Translate only the words (labels, sentences, day and month names). Keep EXACTLY the "
-    "same: every number, time and date value, emoji, symbol, #id, product name, event title, place "
+    "same: every number, time and date value, emoji, symbol, #id, product name, event title, exercise name, place "
     "name, URL, the line breaks and the order of the lines. Lines full of numbers (weather, prices) "
     "must be translated too: translate their words, for example 'feels like', 'today', 'rain', "
     "'tracked', 'no changes since yesterday'. Do not add or remove anything. "

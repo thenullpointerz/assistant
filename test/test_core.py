@@ -94,8 +94,9 @@ expected_tools = [
     "save_recipe", "save_lesson",
     "list_calendar_events", "create_calendar_event",
     "set_my_city",
+    "log_workout", "get_gym_history", "get_gym_progress", "list_gym_exercises", "rename_gym_exercise",
 ]
-check("all 15 tools are offered to Gemini", tool_names == expected_tools)
+check("all 20 tools are offered to Gemini", tool_names == expected_tools)
 afc = calls[-1]["config"].automatic_function_calling
 check("tool calls are capped", afc.maximum_remote_calls == brain.MAX_TOOL_CALLS == 10)
 

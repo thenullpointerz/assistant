@@ -609,6 +609,29 @@ with patch.object(tb.location, "clear_place", return_value=True):
     u, _ = command(tb.city_command, ME, ["reset"])
     check("/city reset forgets it", last_text(u).startswith("Forgotten"))
 
+memory.add_gym_entry("Press de banca", "banca pres", "2026-11-03", 3, 8, 40.0, "lb", "")
+u, _ = command(tb.gym_command)
+check("/gym lists the last entry of each exercise, in your language", last_text(u).startswith("[💪 Gym\nPress de banca: 3×8 @ 40 lb"))
+u, _ = command(tb.gym_command, ME, ["press", "banca"])
+check("/gym <exercise> shows its history", last_text(u).startswith("[💪 Press de banca\n#1 ") and "Heaviest: 40 lb" in last_text(u))
+u, _ = command(tb.gym_command, STRANGER)
+check("/gym ignores strangers", u.message.reply_text.await_count == 0)
+memory.add_gym_entry("Press de banca", "banca pres", "2026-10-01", 3, 8, 35.0, "lb", "")
+u, _ = command(tb.progress_command)
+check("/progress shows all exercises, in your language", last_text(u).startswith("[📈 Progress"))
+u, _ = command(tb.progress_command, ME, ["press", "banca"])
+check("/progress <exercise> shows that exercise", last_text(u).startswith("[📈 Press de banca") and "Weight: 35 → 40 lb" in last_text(u))
+u, _ = command(tb.progress_command, STRANGER)
+check("/progress ignores strangers", u.message.reply_text.await_count == 0)
+u, _ = command(tb.gymdel_command)
+check("/gymdel without an id explains how to use it", "Usage: /gymdel" in last_text(u))
+u, _ = command(tb.gymdel_command, STRANGER, ["1"])
+check("/gymdel ignores strangers and deletes nothing", u.message.reply_text.await_count == 0 and len(memory.gym_entries()) == 2)
+u, _ = command(tb.gymdel_command, ME, ["1"])
+check("/gymdel deletes the entry and says which", "Deleted #1: Press de banca" in last_text(u) and len(memory.gym_entries()) == 1)
+u, _ = command(tb.gymdel_command, ME, ["99"])
+check("/gymdel with an unknown id says so", "No gym entry with id 99" in last_text(u))
+
 with patch.object(tb.briefing, "build_morning_summary", return_value="SUMMARY"):
     u, _ = command(tb.summary_command)
     check("/summary sends the summary now, in your language", last_text(u) == "[SUMMARY]")
@@ -656,7 +679,7 @@ tb.config.TELEGRAM_TOKEN = original_token
 handlers = application.handlers[0]
 commands = {cmd for h in handlers if type(h).__name__ == "CommandHandler" for cmd in h.commands}
 check("every command is registered",
-      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices", "weblink", "untrack", "agenda", "summary", "status", "city"})
+      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices", "weblink", "untrack", "agenda", "summary", "status", "city", "gym", "progress", "gymdel"})
 check("buttons and messages are registered",
       {type(h).__name__ for h in handlers} >= {"CallbackQueryHandler", "MessageHandler"})
 check("feedback and Undo buttons each have their handler",
