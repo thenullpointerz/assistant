@@ -6,6 +6,9 @@ the Assistant and shows the result (with 👍/👎 buttons). The assistant's own
 logic lives in core/.
 """
 
+import asyncio
+import secrets
+
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -25,6 +28,7 @@ from core.assistant import (
     Assistant,
     AssistantBusy,
 )
+from core.cards import format_calendar_card
 from core.price_checks import (
     format_check_summary,
     format_drop_alert,
@@ -33,11 +37,14 @@ from core.price_checks import (
     schedule_text,
 )
 from core.transcribe import TranscriptionError, transcribe
+from integrations.calendar import CalendarError, get_calendar
 from pricewatch import storage as pricewatch_storage
 from pricewatch.report import format_watch_list
 
 # The assistant this interface talks to (tests can replace it).
 assistant = Assistant()
+
+MAX_UNDO_BUTTONS = 50  # How many recent event cards keep a working Undo button.
 
 # Voice notes: limits and the file extension to send to the transcription service.
 MAX_VOICE_SECONDS = 180  # Longer audio is refused (keeps requests small and quick).
@@ -126,8 +133,9 @@ async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
     message = update.message
     try:
         result = await assistant.handle_message(update.effective_user.id, text, image)
-    except AssistantBusy:
+    except AssistantBusy as busy:
         await message.reply_text("Gemini is overloaded right now. Try again in a minute.")
+        await send_cards(message, context, busy.cards)  # Whatever was done before the failure is still shown.
         return
 
     # Send the answer with the 👍/👎 buttons (Telegram limit: 4096 characters).
@@ -138,6 +146,46 @@ async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
     answers[sent.message_id] = result.answer_id
     while len(answers) > MAX_TRACKED_ANSWERS:
         answers.pop(next(iter(answers)))  # Dicts keep insertion order: drop the oldest.
+
+    await send_cards(message, context, result.cards)
+
+
+async def send_cards(message, context: ContextTypes.DEFAULT_TYPE, cards: list) -> None:
+    """Shows what the tools did besides answering: each created event, with an Undo button.
+
+    The card text comes from the data the calendar stored, not from the model.
+    """
+    for card in cards:
+        undo = context.bot_data.setdefault("undo", {})
+        token = secrets.token_hex(4)  # callback_data is limited to 64 bytes, so it carries this short token.
+        undo[token] = {"event_id": card.event.id, "title": card.event.title}
+        while len(undo) > MAX_UNDO_BUTTONS:
+            undo.pop(next(iter(undo)))  # Drop the oldest.
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("↩", callback_data=f"cal:undo:{token}")]])
+        await message.reply_text(format_calendar_card(card)[:4096], reply_markup=keyboard)
+
+
+async def undo_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs when the user presses ↩ under an event card: deletes that event."""
+    if not is_allowed(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    token = query.data.removeprefix("cal:undo:")
+    item = context.bot_data.get("undo", {}).get(token)
+    if item is None:
+        # The bot restarted since that card was sent.
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("I no longer have that event in memory: delete it from your calendar app.")
+        return
+    try:
+        # The calendar call is blocking: run it in a worker thread so the bot stays responsive.
+        await asyncio.to_thread(get_calendar().delete_event, item["event_id"])
+    except CalendarError as error:
+        await query.message.reply_text(f"I could not delete it: {error}")  # The button stays, so it can be retried.
+        return
+    context.bot_data["undo"].pop(token, None)
+    await query.edit_message_text(f"↩ Deleted: {item['title']}")  # Editing the text also removes the button.
 
 
 def _seconds(duration) -> float:
@@ -367,6 +415,7 @@ def build_application():
     app.add_handler(CommandHandler("lessons", lessons_command))
     app.add_handler(CommandHandler("dellesson", dellesson_command))
     app.add_handler(CallbackQueryHandler(feedback_button, pattern="^fb:"))
+    app.add_handler(CallbackQueryHandler(undo_button, pattern="^cal:undo:"))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, reply))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_reply))
     app.add_handler(CommandHandler("tracked", tracked_command))

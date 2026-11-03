@@ -16,7 +16,9 @@ from google.genai import types
 
 import memory
 from core import llm
+from core.cards import start_collecting
 from core.prompts import build_system_prompt
+from tools.calendar_tools import create_calendar_event, list_calendar_events
 from tools.learning import remember, save_lesson, save_recipe
 from tools.prices import (
     current_user_id,
@@ -34,6 +36,7 @@ from tools.web_search import search_web
 MAX_HISTORY = 20  # Keep only the last 20 entries of each conversation to limit tokens.
 MAX_TRACKED_ANSWERS = 50  # How many recent answers per user can still be rated.
 MAX_TOOL_CALLS = 10  # At most this many tool calls per user message.
+MAX_RECENT_USER_TEXTS = 4  # How many of the user's own messages the tools can check dates against.
 
 # Tools Gemini is allowed to call. Add a new capability here.
 TOOLS = [
@@ -41,6 +44,7 @@ TOOLS = [
     search_product_pages, list_products_on_page,
     get_product_price, track_product, list_tracked_products, stop_tracking,
     save_recipe, save_lesson,
+    list_calendar_events, create_calendar_event,
 ]
 
 # Outcomes of Assistant.rate().
@@ -50,7 +54,15 @@ RATE_UNKNOWN = "unknown_answer"  # That answer is no longer known (e.g. after a 
 
 
 class AssistantBusy(Exception):
-    """Raised when every Gemini model failed to answer."""
+    """Raised when every Gemini model failed to answer.
+
+    `cards` holds anything a tool already did before the failure (for example an
+    event that was created), so the interface can still show it to the user.
+    """
+
+    def __init__(self, message: str = "", cards: list | None = None):
+        super().__init__(message)
+        self.cards = cards or []
 
 
 @dataclass
@@ -59,6 +71,7 @@ class Reply:
 
     text: str
     answer_id: int  # Pass it to Assistant.rate() when the user rates this answer.
+    cards: list = field(default_factory=list)  # Extra things to show (see core/cards.py).
 
 
 @dataclass
@@ -72,6 +85,8 @@ class Session:
     # Recent answers, so they can be rated later: answer_id -> {"question", "answer"}.
     answers: OrderedDict = field(default_factory=OrderedDict)
     next_answer_id: int = 1
+    # The user's own last messages, as they wrote or said them (newest first).
+    recent_user_texts: list = field(default_factory=list)
 
 
 class Assistant:
@@ -103,6 +118,10 @@ class Assistant:
             image_part = types.Part.from_bytes(data=image, mime_type=image_mime)
             if not user_text:
                 user_text = "What product is in this photo?"
+
+        # Cards the tools leave for the user while answering. The tools also get the user's
+        # own recent words (newest first) to double-check dates against what was really said.
+        outbox = start_collecting([user_text] + session.recent_user_texts)
 
         # If the user just pressed 👎, this message is the correction we asked for.
         pending, session.pending_correction = session.pending_correction, None
@@ -143,7 +162,7 @@ class Assistant:
             # the pending correction so it is not lost.
             session.history.pop()
             session.pending_correction = pending
-            raise AssistantBusy("Every Gemini model failed.") from error
+            raise AssistantBusy("Every Gemini model failed.", outbox.cards) from error
 
         if image_part:
             # Do not resend the photo bytes with every later request: keep only text.
@@ -155,6 +174,7 @@ class Assistant:
         answer = response.text or "(empty response)"
         session.history.append(types.Content(role="model", parts=[types.Part(text=answer)]))
         del session.history[:-MAX_HISTORY]  # Drop the oldest entries beyond the limit.
+        session.recent_user_texts = ([user_text] + session.recent_user_texts)[:MAX_RECENT_USER_TEXTS]
 
         # Remember the answer so it can be rated later.
         answer_id = session.next_answer_id
@@ -163,7 +183,7 @@ class Assistant:
         while len(session.answers) > MAX_TRACKED_ANSWERS:
             session.answers.popitem(last=False)  # Drop the oldest.
 
-        return Reply(text=answer, answer_id=answer_id)
+        return Reply(text=answer, answer_id=answer_id, cards=outbox.cards)
 
     def rate(self, user_id: int, answer_id: int, rating: int) -> str:
         """Records a 👍 (1) or 👎 (-1) for an answer.

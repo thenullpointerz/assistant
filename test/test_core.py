@@ -92,8 +92,9 @@ expected_tools = [
     "search_product_pages", "list_products_on_page", "get_product_price",
     "track_product", "list_tracked_products", "stop_tracking",
     "save_recipe", "save_lesson",
+    "list_calendar_events", "create_calendar_event",
 ]
-check("all 12 tools are offered to Gemini", tool_names == expected_tools)
+check("all 14 tools are offered to Gemini", tool_names == expected_tools)
 afc = calls[-1]["config"].automatic_function_calling
 check("tool calls are capped", afc.maximum_remote_calls == brain.MAX_TOOL_CALLS == 10)
 
@@ -150,6 +151,77 @@ except AssistantBusy:
 check("when every model fails, AssistantBusy is raised", raised)
 check("the failed message is removed from the history", b._sessions[5].history == [])
 check("a pending correction survives a failure", b._sessions[5].pending_correction == {"question": "q", "answer": "a"})
+
+# ---------- Cards left by tools (for example a created calendar event) ----------
+
+from core import cards as card_module  # noqa: E402
+from integrations.calendar.base import CalendarEvent  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+sample_event = CalendarEvent("evt1", "Dentist", datetime(2026, 11, 27, 13, tzinfo=timezone.utc), datetime(2026, 11, 27, 15, tzinfo=timezone.utc))
+
+
+async def generate_with_card(history, gen_config):
+    """A fake Gemini that 'calls a tool' leaving a card, like create_calendar_event would."""
+    card_module.add_card(card_module.CalendarCard(sample_event), signature="dentist")
+    return SimpleNamespace(text="Done")
+
+
+cards_assistant = Assistant(generate=generate_with_card)
+first_reply = send(cards_assistant, 11, "add the dentist")
+check("cards left by tools come back with the reply", [c.event.title for c in first_reply.cards] == ["Dentist"])
+check("an answer without tool cards has an empty list", send(a, 11, "plain").cards == [])
+second_reply = send(cards_assistant, 11, "add the dentist again")
+check("each message starts with a fresh outbox (the same event may be created again)", len(second_reply.cards) == 1)
+
+
+async def generate_card_then_fail(history, gen_config):
+    card_module.add_card(card_module.CalendarCard(sample_event))
+    raise RuntimeError("every model failed after the tool ran")
+
+
+try:
+    send(Assistant(generate=generate_card_then_fail), 12, "add the dentist")
+    carried = None
+except AssistantBusy as busy:
+    carried = busy.cards
+check("when Gemini fails after a tool acted, the card is still carried by the error",
+      carried is not None and [c.event.title for c in carried] == ["Dentist"])
+
+# ---------- The user's own words are available to the tools ----------
+
+seen_words = []
+
+
+async def generate_recording_words(history, gen_config):
+    seen_words.append(card_module.user_texts())
+    return SimpleNamespace(text="ok")
+
+
+words_assistant = Assistant(generate=generate_recording_words)
+last_reply = None
+for message in ("first", "second", "third"):
+    last_reply = send(words_assistant, 21, message)
+check("tools see the user's own words, newest first, with the earlier messages",
+      seen_words[-1] == ["third", "second", "first"])
+
+for message in ("four", "five", "six"):
+    send(words_assistant, 21, message)
+check("only the last few messages are kept", len(seen_words[-1]) == brain.MAX_RECENT_USER_TEXTS + 1)
+
+words_assistant.rate(21, last_reply.answer_id, -1)
+send(words_assistant, 21, "my correction")
+check("a correction reaches the tools as the user wrote it, not wrapped in instructions",
+      seen_words[-1][0] == "my correction")
+
+failing_words = Assistant(generate=failing_generate)
+try:
+    send(failing_words, 22, "this one fails")
+except AssistantBusy:
+    pass
+check("a message that failed is not remembered", failing_words._sessions[22].recent_user_texts == [])
+send(words_assistant, 23, "alone")  # Same assistant, a different user.
+check("another user's words never leak into a session", seen_words[-1] == ["alone"])
 
 # ---------- Limits ----------
 

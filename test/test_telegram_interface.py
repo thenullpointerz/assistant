@@ -340,6 +340,129 @@ text = last_text(u)
 check("/help lists every command", all(f"/{name}" in text for name, _, _ in tb.COMMANDS))
 check("/help lists every natural-language example", all(example in text for example in tb.NATURAL_EXAMPLES))
 
+# ---------- Calendar cards and the Undo button ----------
+
+from datetime import datetime, timezone  # noqa: E402
+
+from core.cards import CalendarCard, format_calendar_card  # noqa: E402
+from integrations.calendar import CalendarError, use_calendar  # noqa: E402
+from integrations.calendar.base import Calendar, CalendarEvent  # noqa: E402
+
+
+class DeletingCalendar(Calendar):
+    """Only delete_event matters here: it records what it was asked to remove."""
+
+    def __init__(self):
+        self.deleted, self.fail_with = [], None
+
+    def timezone(self): return "UTC"
+    def list_events(self, start, end): return []
+    def create_event(self, *args, **kwargs): raise NotImplementedError
+
+    def delete_event(self, event_id):
+        if self.fail_with:
+            raise CalendarError(self.fail_with)
+        self.deleted.append(event_id)
+
+
+deleting = DeletingCalendar()
+use_calendar(deleting)
+event = CalendarEvent("evt-42@google.com", "Dentist", datetime(2026, 11, 27, 13, tzinfo=timezone.utc),
+                      datetime(2026, 11, 27, 15, tzinfo=timezone.utc), reminders_minutes=[4320])
+card = CalendarCard(event)
+
+
+class CardAssistant(FakeAssistant):
+    """Answers like the fake one, and also hands back a created-event card."""
+
+    async def handle_message(self, user_id, text="", image=None, image_mime="image/jpeg"):
+        result = await super().handle_message(user_id, text, image)
+        if self.busy:
+            return result
+        return Reply(text=result.text, answer_id=result.answer_id, cards=[card])
+
+
+real_fake = tb.assistant
+card_fake = CardAssistant()
+tb.assistant = card_fake
+
+u, c = make_update(ME, "add the dentist"), make_context()
+run(tb.reply(u, c))
+texts = voice_texts(u)
+check("the answer comes first and the event card second", texts == ["answer", format_calendar_card(card)])
+card_markup = u.message.reply_text.await_args.kwargs["reply_markup"]
+button = card_markup.inline_keyboard[0][0]
+check("the card has an Undo button with a short callback", button.text == "↩" and button.callback_data.startswith("cal:undo:")
+      and len(button.callback_data.encode()) <= 64)
+token = button.callback_data.removeprefix("cal:undo:")
+check("the button token is linked to the created event", c.bot_data["undo"][token] == {"event_id": "evt-42@google.com", "title": "Dentist"})
+check("the answer keeps its own 👍/👎 buttons", u.message.reply_text.await_args_list[0].kwargs["reply_markup"] is tb.FEEDBACK_KEYBOARD)
+
+
+def undo_update(user_id, data):
+    query = SimpleNamespace(
+        data=data, message=SimpleNamespace(message_id=600, reply_text=AsyncMock()),
+        answer=AsyncMock(), edit_message_reply_markup=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    return SimpleNamespace(effective_user=SimpleNamespace(id=user_id), callback_query=query), query
+
+
+uu, query = undo_update(ME, f"cal:undo:{token}")
+run(tb.undo_button(uu, c))
+check("pressing ↩ deletes that event from the calendar", deleting.deleted == ["evt-42@google.com"])
+check("and the card becomes a 'Deleted' note without the button", query.edit_message_text.await_args.args == ("↩ Deleted: Dentist",))
+check("the used token is forgotten", token not in c.bot_data["undo"])
+
+uu, query = undo_update(ME, f"cal:undo:{token}")
+run(tb.undo_button(uu, c))
+check("pressing it again does not delete anything twice", deleting.deleted == ["evt-42@google.com"]
+      and "no longer have that event" in query.message.reply_text.await_args.args[0])
+
+u, c = make_update(ME, "add the dentist"), make_context()
+run(tb.reply(u, c))
+token = u.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.removeprefix("cal:undo:")
+deleting.fail_with = "refused: that event was not created by the assistant"
+uu, query = undo_update(ME, f"cal:undo:{token}")
+run(tb.undo_button(uu, c))
+check("a calendar failure is explained and the button stays usable",
+      "I could not delete it: refused" in query.message.reply_text.await_args.args[0]
+      and token in c.bot_data["undo"] and query.edit_message_text.await_count == 0)
+deleting.fail_with = None
+
+uu, query = undo_update(STRANGER, f"cal:undo:{token}")
+before = list(deleting.deleted)
+run(tb.undo_button(uu, c))
+check("a stranger cannot undo anything", deleting.deleted == before and query.answer.await_count == 0)
+
+c = make_context()
+for number in range(tb.MAX_UNDO_BUTTONS + 5):
+    run(tb.send_cards(make_update(ME).message, c, [card]))
+check("only the most recent cards keep a working Undo button", len(c.bot_data["undo"]) == tb.MAX_UNDO_BUTTONS)
+
+card_fake.busy = True
+u, c = make_update(ME, "add the dentist"), make_context()
+card_fake.cards_on_busy = [card]
+
+
+async def busy_with_cards(user_id, text="", image=None, image_mime="image/jpeg"):
+    raise AssistantBusy("down", [card])
+
+
+card_fake.handle_message = busy_with_cards
+run(tb.reply(u, c))
+check("if Gemini fails after an event was created, the user still sees the card",
+      voice_texts(u) == ["Gemini is overloaded right now. Try again in a minute.", format_calendar_card(card)])
+card_fake.busy = False
+
+tb.assistant = CardAssistant()
+tb.transcribe = AsyncMock(return_value="add the dentist")
+u, c = make_voice_update(ME, voice=make_voice()), make_context()
+run(tb.voice_reply(u, c))
+check("a voice note shows the event card too", voice_texts(u) == ["🎤 add the dentist", "answer", format_calendar_card(card)])
+
+tb.assistant = real_fake
+use_calendar(None)
+
 # ---------- /tracked (straight from the database, no AI) ----------
 
 u, _ = command(tb.tracked_command)
@@ -435,6 +558,8 @@ check("every command is registered",
       commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices"})
 check("buttons and messages are registered",
       {type(h).__name__ for h in handlers} >= {"CallbackQueryHandler", "MessageHandler"})
+check("feedback and Undo buttons each have their handler",
+      sum(type(h).__name__ == "CallbackQueryHandler" for h in handlers) == 2)
 check("text/photo and voice/audio each have their message handler",
       sum(type(h).__name__ == "MessageHandler" for h in handlers) == 2)
 check("the price check job is scheduled", [j.name for j in application.job_queue.jobs()] == ["price_check_job"])

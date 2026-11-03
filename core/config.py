@@ -34,6 +34,15 @@ GROQ_STT_MODEL = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 # Language hint for Whisper (ISO code such as "es" or "en"). Empty = detect it.
 GROQ_STT_LANGUAGE = os.environ.get("GROQ_STT_LANGUAGE", "")
 
+# ---------- Calendar ----------
+# "appsscript" (default): a Google Apps Script web app, no Google Cloud billing needed.
+# "google": the official Calendar API (reserved, not implemented yet).
+# Without the URL and the secret the calendar tools just say they are not configured.
+
+CALENDAR_BACKEND = os.environ.get("CALENDAR_BACKEND", "appsscript")
+APPS_SCRIPT_URL = os.environ.get("APPS_SCRIPT_URL", "")
+APPS_SCRIPT_SECRET = os.environ.get("APPS_SCRIPT_SECRET", "")
+
 # ---------- Price tracking ----------
 
 # Times of day when tracked prices are checked: HH:MM on a 24-hour clock, separated
