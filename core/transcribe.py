@@ -13,6 +13,20 @@ from core import config
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 TIMEOUT_SECONDS = 60
 
+# Audio formats the transcription service accepts, by MIME type. The service reads the
+# format from the file name, so callers need the right extension.
+AUDIO_EXTENSIONS = {
+    "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a",
+    "audio/m4a": "m4a", "audio/wav": "wav", "audio/x-wav": "wav", "audio/webm": "webm",
+    "audio/flac": "flac",
+}
+
+
+def extension_for(mime_type: str | None) -> str:
+    """File extension for a MIME type such as "audio/webm;codecs=opus" (ogg when unknown)."""
+    base = (mime_type or "").split(";")[0].strip().lower()
+    return AUDIO_EXTENSIONS.get(base, "ogg")
+
 
 class TranscriptionError(Exception):
     """Raised when the audio could not be turned into text. The message is safe to show."""

@@ -8,7 +8,7 @@ import sys
 import httpx
 
 from core import config
-from core.transcribe import GROQ_URL, TranscriptionError, transcribe
+from core.transcribe import GROQ_URL, TranscriptionError, extension_for, transcribe
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -102,6 +102,14 @@ check("a network failure is reported without raw details", error is not None and
 
 error = failure_of(answer_with(200, text="this is not json"))
 check("an unreadable answer is reported", error is not None and "unreadable" in str(error))
+
+# ---------- File extension from the MIME type ----------
+
+check("webm with codec details", extension_for("audio/webm;codecs=opus") == "webm")
+check("mp4 from Safari becomes m4a", extension_for("audio/mp4") == "m4a")
+check("telegram's ogg", extension_for("audio/ogg") == "ogg")
+check("case and spaces do not matter", extension_for(" Audio/WEBM ; codecs=opus") == "webm")
+check("unknown or missing types default to ogg", extension_for("application/x-nothing") == "ogg" and extension_for(None) == "ogg" and extension_for("") == "ogg")
 
 # ---------- Result ----------
 

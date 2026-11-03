@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from google.genai import types
 
 import memory
-from core import llm
+from core import llm, localize
 from core.cards import start_collecting
 from core.prompts import build_system_prompt
 from tools.calendar_tools import create_calendar_event, list_calendar_events
@@ -30,6 +30,7 @@ from tools.prices import (
     track_product,
 )
 from tools.read_webpage import read_webpage
+from tools.location import set_my_city
 from tools.weather import get_weather
 from tools.web_search import search_web
 
@@ -45,6 +46,7 @@ TOOLS = [
     get_product_price, track_product, list_tracked_products, stop_tracking,
     save_recipe, save_lesson,
     list_calendar_events, create_calendar_event,
+    set_my_city,
 ]
 
 # Outcomes of Assistant.rate().
@@ -104,9 +106,11 @@ class Assistant:
         text: str = "",
         image: bytes | None = None,
         image_mime: str = "image/jpeg",
+        voice: bool = False,
     ) -> Reply:
         """Answers one user message (with an optional photo).
 
+        `voice` says the answer will be read aloud, so it is worded for speaking.
         Raises AssistantBusy if every Gemini model fails.
         """
         current_user_id.set(user_id)  # Tell the tools who is asking.
@@ -148,7 +152,7 @@ class Assistant:
         turn_index = len(session.history) - 1  # Position of this message, to slim it down later.
 
         gen_config = types.GenerateContentConfig(
-            system_instruction=build_system_prompt(),  # Rebuilt every time -> always fresh.
+            system_instruction=build_system_prompt(voice=voice),  # Rebuilt every time -> always fresh.
             tools=TOOLS,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 maximum_remote_calls=MAX_TOOL_CALLS,
@@ -175,6 +179,7 @@ class Assistant:
         session.history.append(types.Content(role="model", parts=[types.Part(text=answer)]))
         del session.history[:-MAX_HISTORY]  # Drop the oldest entries beyond the limit.
         session.recent_user_texts = ([user_text] + session.recent_user_texts)[:MAX_RECENT_USER_TEXTS]
+        localize.remember_user_text(user_text)
 
         # Remember the answer so it can be rated later.
         answer_id = session.next_answer_id
@@ -184,6 +189,11 @@ class Assistant:
             session.answers.popitem(last=False)  # Drop the oldest.
 
         return Reply(text=answer, answer_id=answer_id, cards=outbox.cards)
+
+    async def localize(self, user_id: int, text: str) -> str:
+        """Text built by code (agenda, summary, status) in the language the user speaks. Never raises."""
+        recent = self._session(user_id).recent_user_texts
+        return await localize.localize(text, self._generate, recent)
 
     def rate(self, user_id: int, answer_id: int, rating: int) -> str:
         """Records a 👍 (1) or 👎 (-1) for an answer.

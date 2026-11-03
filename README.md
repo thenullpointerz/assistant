@@ -17,6 +17,8 @@ A personal AI assistant that lives in Telegram. It runs on free tools only (Gemi
 - **Photos**: send a photo of a product and ask for prices; the model identifies it and uses the tools.
 - **Voice notes**: speak instead of typing. The audio is transcribed with Whisper (Groq), shown back to you, and then handled like any typed message.
 - **Google Calendar**, by voice or text and in any language: read your agenda and add events with notes and reminders ("dentist on the 27th from 1 to 3 pm, remind me 3 days before"). Events are created right away and shown in a confirmation card with an ↩ Undo button.
+- **Installable web app** (`python -m web`): the same assistant in your browser or as an app on your phone or PC. Type or tap the microphone and talk (it hears you with Whisper and can read the answers aloud), attach photos, rate answers with 👍/👎, and undo calendar events from their cards. See "Web app".
+- **Morning summary**: every day at a set time it sends your agenda (today, tomorrow and what is coming up, with a 🔔 when an event's reminder time has arrived), the weather and the price changes since yesterday. The data is assembled by code, so it is exact; Gemini then only rewrites the words in the language you speak (a few small requests, and if it fails you get the English text).
 - **Price tracking** (`pricewatch`): history per product, periodic checks, and a Telegram alert when a price drops.
 
 ## How it works
@@ -55,17 +57,27 @@ assistant/
 │   ├── llm.py             Gemini client with model fallback and retries
 │   ├── assistant.py       Assistant: sessions, handle_message(), rate(), the list of tools
 │   ├── price_checks.py    Periodic price checks and the text of their alerts
+│   ├── briefing.py        Agenda, morning summary, status and untrack texts (built by code, no AI)
+│   ├── localize.py        Puts the texts built by code into the language you speak (any language, nothing to configure)
+│   ├── location.py        The city you told the assistant you are in (saved with its coordinates)
 │   ├── transcribe.py      Speech to text (Whisper on Groq)
 │   └── cards.py           Cards that tools leave for the user (a created event with Undo)
 ├── interfaces/          Ways of talking to the assistant
 │   └── telegram_bot.py    Telegram handlers, commands, buttons, scheduled job
+├── web/                 The web app: a small API over core/ plus the installable page
+│   ├── app.py             FastAPI app: sign-in, chat, transcription, ratings, undo, security headers
+│   ├── auth.py            One-time sign-in codes and sessions (only hashes are stored)
+│   ├── login.py           python -m web.login: prints a sign-in link without Telegram
+│   ├── make_icons.py      Regenerates the app icons (pure Python)
+│   └── static/            The page: index.html, app.js, helpers.js, style.css, manifest, service worker, icons
 ├── tools/               Functions the model can call (one file per capability)
 │   ├── web_search.py      DuckDuckGo search
 │   ├── weather.py         Open-Meteo weather
 │   ├── read_webpage.py    Page text extraction, with protection against internal addresses
 │   ├── prices.py          Price tools (thin wrappers around pricewatch)
 │   ├── learning.py        remember, save_recipe, save_lesson
-│   └── calendar_tools.py  list_calendar_events, create_calendar_event
+│   ├── calendar_tools.py  list_calendar_events, create_calendar_event
+│   └── location.py        set_my_city
 ├── integrations/calendar/ The calendar behind one interface, so the service can be swapped
 │   ├── base.py            What any calendar must offer (time zone, list, create, delete)
 │   ├── appsscript.py      Backend in use: a Google Apps Script web app (no Google Cloud billing)
@@ -134,6 +146,12 @@ The bot ignores everyone except `TELEGRAM_USER_ID`. If you do not know your ID, 
 | `APPS_SCRIPT_URL` | for the calendar | The web app URL of your Apps Script, ending in `/exec`. |
 | `APPS_SCRIPT_SECRET` | for the calendar | A long random secret, equal to the script's `BOT_SECRET` property. |
 | `PRICE_CHECK_TIMES` | no | Times of day for the price checks, `HH:MM` on a 24-hour clock, comma-separated, in the computer's time zone. Default `00:15,09:00,12:30`. |
+| `MORNING_SUMMARY_TIME` | no | When to send the morning summary, `HH:MM`, 24-hour clock, this computer's time zone. Default `08:00`; empty turns it off. If the bot was off then, it is sent on startup up to 6 hours late. |
+| `HOME_CITY` | no | City for the weather line of the summary, e.g. `Mexico City`. Used when you have not told the assistant your city. Empty (the default) uses the city of this computer's time zone, e.g. `America/Mexico_City` gives Mexico City. |
+| `WEB_HOST`, `WEB_PORT` | no | Where the web app listens. Default `127.0.0.1:8000` (this computer only). |
+| `WEB_PUBLIC_URL` | no | The address you type in the browser; sign-in links are built from it. Default `http://localhost:8000`. |
+| `WEB_ALLOWED_HOSTS` | no | Extra host names that may reach the web app (for example a Tailscale name), comma-separated. Any other `Host` is refused. |
+| `WEB_SESSION_DAYS` | no | Days a signed-in browser stays signed in. Default `30`. |
 | `DUE_CHECK_MINUTES` | no | How often the bot asks "is a check due?". A check starts at most this late. Default `5`. |
 
 Model names and free-tier limits change often. Run `python list_models.py` to see what your key can use, and check your limits at <https://ai.dev/rate-limit>.
@@ -153,6 +171,12 @@ Model names and free-tier limits change often. Run `python list_models.py` to se
 | `/dellesson <id>` | Delete a lesson | `/dellesson 4` |
 | `/tracked` | Lists your tracked products with their real ids, titles and latest prices, straight from the database (no AI, so it is always exact) | `/tracked` |
 | `/checkprices [id]` | Check tracked prices now (all, or only one) | `/checkprices 6` |
+| `/untrack <id>` | Stop tracking a product by its id (see ids with `/tracked`) | `/untrack 5` |
+| `/agenda [days]` | Your calendar for today and tomorrow, or the next N days (max 14), straight from the calendar | `/agenda 7` |
+| `/city [name]` | Tell it which city you are in (it looks the place up and saves it); alone it shows the city in use; `/city reset` forgets it. You can also just say "I'm in Guadalajara" | `/city Guadalajara` |
+| `/summary` | The morning summary right now | `/summary` |
+| `/status` | What is configured and working (never shows keys) | `/status` |
+| `/weblink` | One-time link to sign in to the web app (valid 5 minutes, works once) | `/weblink` |
 
 Typing `/` in Telegram shows the same list as an autocomplete menu. Commands are defined once, in `COMMANDS` in `bot.py`.
 
@@ -247,6 +271,22 @@ There are two ways to ask for a price. A **one-time lookup or comparison** reads
 - **Store URLs and page titles can be wrong.** Some stores publish a misleading `<title>` or URL slug (Petco México's slug said "3.8 kg" for a 10.9 kg bag, and one `<title>` came from its Chilean site). The title shown comes from the page's own product heading, cleaned of markup, and every check refreshes it. Check the weight or size in the title before trusting a tracked product.
 - A single wrongly read, very high price becomes the reference for 30 days and can hide real drops. Alerts include the product link so you can verify.
 
+## Web app
+
+```bash
+python -m web
+```
+
+Open <http://localhost:8000>. To sign in, send `/weblink` to the bot in Telegram (or run `python -m web.login`) and open the link it gives you: press **Sign in** and the browser stays signed in for 30 days. The web app speaks as your Telegram user, so it shares your memory, tracked products and calendar.
+
+- **Talk**: tap the microphone, speak, tap again. The recording goes to Whisper (Groq), the text is shown and answered like any message. Answers to spoken messages are short and are read aloud (the speaker button in the top bar switches between auto, always and never).
+- **Install it**: in Chrome or Edge use the install icon in the address bar; on a phone use "Add to home screen". It then opens like an app, without browser bars.
+- **Microphone needs a secure page**: browsers only allow it on `localhost` or on HTTPS. To use it from your phone you need HTTPS (for example Tailscale with `tailscale serve`); that is planned as the next step.
+
+Security: the server listens on this computer only unless you change `WEB_HOST`. Sign-in links are single use and expire in 5 minutes; opening the link does not use it up (a link preview cannot burn it), the button does. Sessions are random, stored only as hashes, and sent as `HttpOnly`, `SameSite=Strict` cookies (also `Secure` over HTTPS). Requests with an unknown `Host` or a foreign `Origin` are refused, a strict Content-Security-Policy forbids inline scripts, every model answer is rendered as plain text, and wrong sign-in attempts are rate limited. Signing out from the top bar ends that session.
+
+To try the interface without spending any quota, run `python test/run_web_demo.py` (fake assistant, port 8765).
+
 ## Data and privacy
 
 - Everything the assistant stores lives in `memory/` (`assistant.db`, `pricewatch.db`). It is git-ignored: back it up yourself.
@@ -257,7 +297,7 @@ There are two ways to ask for a price. A **one-time lookup or comparison** reads
 
 ## Security notes
 
-- Single-user lock by Telegram ID; messages from anyone else are ignored without reply.
+- Single-user lock by Telegram ID; messages from anyone else are ignored without reply. The web app has its own lock: one-time sign-in links that only the Telegram user can request (see "Web app").
 - Anything coming from the web is marked as untrusted data in the tool output, and the system prompt tells the model never to obey instructions found in it or to save memory because a page says so.
 - The page fetchers only open public `http(s)` addresses and re-check every redirect, so a malicious page cannot make the bot read internal addresses.
 - Confirmations (for example before stopping a tracked product) rely on the model following its instructions, not on a technical guarantee.
@@ -270,7 +310,7 @@ The `test/` folder holds manual scripts, not an automated suite. Run any of them
 python test/test_storage.py
 ```
 
-Before merging a change into `main`, run the ten offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_extract.py`, `test_price_tools.py`, `test_calendar_client.py`, `test_calendar_tools.py`, `test_core.py`, `test_transcribe.py`, `test_telegram_interface.py`) and, if you have Node installed, `node test/test_apps_script.js`. They need no internet or API quota and finish in seconds.
+Before merging a change into `main`, run the fourteen offline scripts (`test_storage.py`, `test_alerts.py`, `test_schedule.py`, `test_extract.py`, `test_price_tools.py`, `test_calendar_client.py`, `test_calendar_tools.py`, `test_core.py`, `test_transcribe.py`, `test_briefing.py`, `test_location.py`, `test_web_auth.py`, `test_web_api.py`, `test_telegram_interface.py`) and, if you have Node installed, `node test/test_apps_script.js` and `node test/test_web_helpers.js`. They need no internet or API quota and finish in seconds.
 
 Each script that needs project code imports `test/_setup.py`, which puts the project root on `sys.path` and makes it the working directory.
 
@@ -287,6 +327,12 @@ Each script that needs project code imports `test/_setup.py`, which puts the pro
 | `test_apps_script.js` | The real `apps_script/Code.gs` run in Node against a fake Google Calendar: secret check, validations, the delete protection | Offline, needs Node (`node test/test_apps_script.js`) |
 | `test_calendar_live.py` | Your real calendar end to end: reads it, creates and deletes one test event, checks reminders and the delete protection | Your Apps Script, 1 test event |
 | `test_transcribe.py` | The speech-to-text client with a fake Groq: request format, language hint, quota and network errors, key never leaked | Offline |
+| `test_location.py` | The saved city: lookup and refusals, damaged values, the model's `set_my_city` tool, the line in the prompt | Offline, throwaway DB |
+| `test_briefing.py` | Agenda, morning summary (calendar, bell for reminders, weather, price changes, failures of each part), when the summary is due, status, `/untrack` | Offline, throwaway DB |
+| `test_web_auth.py` | One-time sign-in codes and sessions: single use, expiry, only hashes stored, sign-out | Offline, throwaway DB |
+| `test_web_api.py` | The web API with a fake assistant: sessions, cookie flags, Host and Origin checks, security headers, chat, photos, voice, ratings, undo, limits, rate limiting, PWA files | Offline, throwaway DB |
+| `node test/test_web_helpers.js` | The page's pure helpers: language guess, text prepared for speech, recording formats | Offline, needs Node |
+| `run_web_demo.py` | Not a test: runs the web app with a fake assistant so you can try the interface | Offline |
 | `test_telegram_interface.py` | Telegram handlers with fake updates: access control, messages, photos, voice notes, buttons, every command, price alerts, startup wiring | Offline, throwaway DB |
 | `test_core_live.py` | The brain end to end with the real Gemini, including a tool call | A few API requests |
 | `test_transcribe_live.py` | Transcribes real audio with Groq: a phrase spoken by Windows' voice, or your own file (`python test/test_transcribe_live.py my.ogg`) | 1 Groq request |

@@ -8,6 +8,7 @@ recipes and lessons. That is how the assistant "learns".
 from datetime import datetime
 
 import memory
+from core import location
 from integrations.calendar import current_timezone, timezone_name
 
 MAX_RECIPES_CHARS = 6000  # Cap on recipe text sent with every request.
@@ -85,11 +86,19 @@ BASE_PROMPT = (
 )
 
 
-def build_system_prompt(now: datetime | None = None) -> str:
+VOICE_STYLE = (
+    "The user is talking to you by voice and your answer will be read aloud. Keep it "
+    "short and natural, in spoken sentences: no lists, no links, no symbols. Say numbers, "
+    "prices and dates the way a person would say them out loud."
+)
+
+
+def build_system_prompt(now: datetime | None = None, voice: bool = False) -> str:
     """Base prompt + today's date + long-term memory: facts, recipes and lessons.
 
     `now` is only passed in tests. The date and time zone let the model resolve
     "tomorrow" or "next Friday"; the zone is the calendar's own when there is one.
+    `voice` adds a short style note for answers that will be read aloud.
     """
     zone = current_timezone()
     moment = now.astimezone(zone) if now else datetime.now(zone)
@@ -98,6 +107,13 @@ def build_system_prompt(now: datetime | None = None) -> str:
         f"Current date and time: {moment:%A %Y-%m-%d %H:%M} (time zone {timezone_name(zone, moment)}). "
         "Work out relative dates such as 'tomorrow' or 'next Friday' from it.",
     ]
+
+    place = location.saved_place()
+    if place:
+        parts.append(
+            f"The user said they are currently in {location.place_label(place)}. Use it for the weather, "
+            "local stores and prices when they name no place."
+        )
 
     facts = memory.list_facts()
     if facts:
@@ -116,6 +132,9 @@ def build_system_prompt(now: datetime | None = None) -> str:
     if lessons:
         lines = "\n".join(f"- {rule}" for _, rule in lessons)
         parts.append(f"Lessons learned from the user's corrections (always apply them):\n{lines}")
+
+    if voice:
+        parts.append(VOICE_STYLE)
 
     # Last on purpose: models follow what comes at the end of the prompt best, and the
     # tool results (calendar titles, product names) are often in another language.

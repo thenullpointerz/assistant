@@ -100,7 +100,7 @@ def make_button_update(user_id, data, message_id=500):
 
 class FakeAssistant:
     def __init__(self):
-        self.messages, self.rates = [], []
+        self.messages, self.rates, self.localized = [], [], []
         self.busy = False
         self.answer = "answer"
         self.rate_outcome = RATE_RECORDED
@@ -114,6 +114,10 @@ class FakeAssistant:
     def rate(self, user_id, answer_id, rating):
         self.rates.append((user_id, answer_id, rating))
         return self.rate_outcome
+
+    async def localize(self, user_id, text):
+        self.localized.append((user_id, text))
+        return "[" + text + "]"
 
 
 fake = FakeAssistant()
@@ -260,6 +264,7 @@ run(tb.feedback_button(u, c))
 check("👍 is forwarded to the assistant", fake.rates == [(ME, 7, 1)])
 check("the buttons are removed after pressing", q.edit_message_reply_markup.await_args.kwargs == {"reply_markup": None})
 check("👍 does not ask for a correction", q.message.reply_text.await_count == 0)
+check("👍 shows a visible popup", q.answer.await_args.args == ("👍 Thanks, noted!",))
 
 fake.rates.clear()
 fake.rate_outcome = RATE_NEEDS_CORRECTION
@@ -268,6 +273,7 @@ c = make_context()
 c.bot_data["answers"] = {500: 7}
 run(tb.feedback_button(u, c))
 check("👎 is forwarded to the assistant", fake.rates == [(ME, 7, -1)])
+check("👎 shows a popup too", q.answer.await_args.args == ("👎 Noted",))
 check("👎 asks what should have been done differently",
       "What should I have done differently?" in q.message.reply_text.await_args.args[0])
 
@@ -533,6 +539,101 @@ except Exception:
     survived = False
 check("a failing scheduled check never crashes the bot", survived)
 
+# ---------- /weblink (one-time sign-in link for the web app) ----------
+
+tb.web_auth.DB_PATH = Path("memory") / "test_telegram_web.db"
+tb.web_auth.DB_PATH.unlink(missing_ok=True)
+
+u, c = make_update(ME), make_context()
+run(tb.weblink_command(u, c))
+link_text = last_text(u)
+code = link_text.split("code=")[-1].replace("</code>", "").strip()
+check("/weblink sends the sign-in link", f"{tb.config.WEB_PUBLIC_URL}/login?code=" in link_text and len(code) >= 20)
+check("/weblink puts the link in monospace so it can be tapped to copy",
+      u.message.reply_text.await_args.kwargs.get("parse_mode") == "HTML" and "<code>http" in link_text)
+check("/weblink turns the link preview off (a preview would visit it)",
+      u.message.reply_text.await_args.kwargs.get("disable_web_page_preview") is True)
+check("the code in the link really signs in, once",
+      tb.web_auth.exchange_code(code) is not None and tb.web_auth.exchange_code(code) is None)
+u, _ = command(tb.weblink_command, STRANGER)
+check("/weblink ignores strangers", u.message.reply_text.await_count == 0)
+
+# ---------- /untrack, /agenda, /summary, /status and the morning job ----------
+
+from unittest.mock import patch  # noqa: E402
+
+u, _ = command(tb.untrack_command)
+check("/untrack without an id explains how to use it", "Usage: /untrack" in last_text(u))
+with patch.object(tb.briefing, "untrack", return_value="Stopped tracking #3 X.") as fake_untrack:
+    u, _ = command(tb.untrack_command, ME, ["3"])
+    check("/untrack passes your user and the id", fake_untrack.call_args.args == (ME, 3) and last_text(u) == "[Stopped tracking #3 X.]")
+    u, _ = command(tb.untrack_command, STRANGER, ["3"])
+    check("/untrack ignores strangers", u.message.reply_text.await_count == 0 and fake_untrack.call_count == 1)
+
+with patch.object(tb.briefing, "format_agenda", return_value="AGENDA") as fake_agenda:
+    u, _ = command(tb.agenda_command)
+    check("/agenda shows today and tomorrow by default", last_text(u) == "[AGENDA]" and fake_agenda.call_args.args == (tb.briefing.DEFAULT_AGENDA_DAYS,))
+    u, _ = command(tb.agenda_command, ME, ["7"])
+    check("/agenda 7 asks for seven days", fake_agenda.call_args.args == (7,))
+    u, _ = command(tb.agenda_command, STRANGER)
+    check("/agenda ignores strangers", u.message.reply_text.await_count == 0)
+with patch.object(tb.briefing, "format_agenda", side_effect=tb.CalendarError("not configured")):
+    u, _ = command(tb.agenda_command)
+    check("/agenda explains a calendar problem", last_text(u) == "[Calendar problem: not configured]")
+
+PLACE = {"name": "Guadalajara", "country": "Mexico", "admin1": "Jalisco", "latitude": 20.6, "longitude": -103.3, "timezone": "America/Mexico_City"}
+with patch.object(tb.location, "set_place", return_value=PLACE) as fake_set:
+    u, _ = command(tb.city_command, ME, ["Guadalajara"])
+    check("/city saves the city and says which place it found", fake_set.call_args.args == ("Guadalajara",)
+          and last_text(u) == "Saved: you are in Guadalajara, Jalisco, Mexico (time zone America/Mexico_City).")
+    u, _ = command(tb.city_command, ME, ["Guadalajara,", "Spain"])
+    check("/city accepts several words", fake_set.call_args.args == ("Guadalajara, Spain",))
+    u, _ = command(tb.city_command, STRANGER, ["Madrid"])
+    check("/city ignores strangers", u.message.reply_text.await_count == 0 and fake_set.call_count == 2)
+with patch.object(tb.location, "set_place", side_effect=LookupError("x")):
+    u, _ = command(tb.city_command, ME, ["Atlantis"])
+    check("/city explains an unknown city", "could not find a city called 'Atlantis'" in last_text(u))
+with patch.object(tb.location, "set_place", side_effect=ValueError("That is too long to be a city name.")):
+    u, _ = command(tb.city_command, ME, ["x"])
+    check("/city passes on a readable refusal", last_text(u) == "That is too long to be a city name.")
+with patch.object(tb.location, "set_place", side_effect=RuntimeError("secret detail")):
+    u, _ = command(tb.city_command, ME, ["Madrid"])
+    check("/city hides unexpected errors", "secret" not in last_text(u) and "try again" in last_text(u).lower())
+with patch.object(tb.briefing, "home_city", return_value=(PLACE, "the city you told me")):
+    u, _ = command(tb.city_command)
+    check("/city alone shows the city in use and where it comes from", "Guadalajara, Jalisco, Mexico (from the city you told me)" in last_text(u))
+with patch.object(tb.briefing, "home_city", return_value=(None, "")):
+    u, _ = command(tb.city_command)
+    check("/city alone says when it does not know", "do not know your city" in last_text(u))
+with patch.object(tb.location, "clear_place", return_value=True):
+    u, _ = command(tb.city_command, ME, ["reset"])
+    check("/city reset forgets it", last_text(u).startswith("Forgotten"))
+
+with patch.object(tb.briefing, "build_morning_summary", return_value="SUMMARY"):
+    u, _ = command(tb.summary_command)
+    check("/summary sends the summary now, in your language", last_text(u) == "[SUMMARY]")
+with patch.object(tb.briefing, "format_status", return_value="STATUS"):
+    u, _ = command(tb.status_command)
+    check("/status sends the status, in your language", last_text(u) == "[STATUS]")
+    u, _ = command(tb.status_command, STRANGER)
+    check("/status ignores strangers", u.message.reply_text.await_count == 0)
+
+with patch.object(tb.briefing, "summary_is_due", return_value=False),         patch.object(tb.briefing, "build_morning_summary") as build:
+    c = make_context()
+    run(tb.morning_summary_job(c))
+    check("the morning job does nothing when it is not due", build.call_count == 0 and c.bot.send_message.await_count == 0)
+
+with patch.object(tb.briefing, "summary_is_due", return_value=True),         patch.object(tb.briefing, "build_morning_summary", return_value="GOOD MORNING"),         patch.object(tb.briefing, "mark_summary_sent") as mark:
+    c = make_context()
+    run(tb.morning_summary_job(c))
+    check("the morning job sends the summary to you and marks it sent",
+          c.bot.send_message.await_args.kwargs == {"chat_id": ME, "text": "[GOOD MORNING]"} and mark.call_count == 1)
+    c = make_context()
+    c.bot.send_message = AsyncMock(side_effect=RuntimeError("network down"))
+    mark.reset_mock()
+    run(tb.morning_summary_job(c))
+    check("a failed send is not marked as sent, so it is retried", mark.call_count == 0)
+
 # ---------- Startup ----------
 
 app = SimpleNamespace(bot=SimpleNamespace(set_my_commands=AsyncMock()))
@@ -555,14 +656,14 @@ tb.config.TELEGRAM_TOKEN = original_token
 handlers = application.handlers[0]
 commands = {cmd for h in handlers if type(h).__name__ == "CommandHandler" for cmd in h.commands}
 check("every command is registered",
-      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices"})
+      commands == {"help", "start", "facts", "forget", "recipes", "delrecipe", "lessons", "dellesson", "tracked", "checkprices", "weblink", "untrack", "agenda", "summary", "status", "city"})
 check("buttons and messages are registered",
       {type(h).__name__ for h in handlers} >= {"CallbackQueryHandler", "MessageHandler"})
 check("feedback and Undo buttons each have their handler",
       sum(type(h).__name__ == "CallbackQueryHandler" for h in handlers) == 2)
 check("text/photo and voice/audio each have their message handler",
       sum(type(h).__name__ == "MessageHandler" for h in handlers) == 2)
-check("the price check job is scheduled", [j.name for j in application.job_queue.jobs()] == ["price_check_job"])
+check("the price check and morning summary jobs are scheduled", sorted(j.name for j in application.job_queue.jobs()) == ["morning_summary_job", "price_check_job"])
 
 # ---------- Result ----------
 

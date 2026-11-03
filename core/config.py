@@ -43,6 +43,18 @@ CALENDAR_BACKEND = os.environ.get("CALENDAR_BACKEND", "appsscript")
 APPS_SCRIPT_URL = os.environ.get("APPS_SCRIPT_URL", "")
 APPS_SCRIPT_SECRET = os.environ.get("APPS_SCRIPT_SECRET", "")
 
+# ---------- Web app ----------
+# The web server listens on this computer only (127.0.0.1) unless you say otherwise.
+# WEB_PUBLIC_URL is the address you type in the browser; sign-in links are built from it.
+# WEB_ALLOWED_HOSTS lists extra host names that may reach the server (for example the
+# Tailscale name or IP): any other Host header is refused, which blocks DNS-rebinding attacks.
+
+WEB_HOST = os.environ.get("WEB_HOST", "127.0.0.1")
+WEB_PORT = int(os.environ.get("WEB_PORT", "8000"))
+WEB_PUBLIC_URL = os.environ.get("WEB_PUBLIC_URL", f"http://localhost:{WEB_PORT}").rstrip("/")
+WEB_ALLOWED_HOSTS = [host.strip() for host in os.environ.get("WEB_ALLOWED_HOSTS", "").split(",") if host.strip()]
+WEB_SESSION_DAYS = int(os.environ.get("WEB_SESSION_DAYS", "30"))
+
 # ---------- Price tracking ----------
 
 # Times of day when tracked prices are checked: HH:MM on a 24-hour clock, separated
@@ -50,6 +62,18 @@ APPS_SCRIPT_SECRET = os.environ.get("APPS_SCRIPT_SECRET", "")
 # it catches up once on startup. Default: just after midnight (when many sales start),
 # mid-morning, and just after noon.
 PRICE_CHECK_TIMES = os.environ.get("PRICE_CHECK_TIMES", "00:15,09:00,12:30")
+
+# ---------- Morning summary ----------
+# A message every morning with your agenda, the weather and your price changes. It is sent
+# at this time (HH:MM, 24-hour clock, this computer's time zone), or as soon as the bot starts
+# if it was off then (up to 6 hours late). Empty turns it off. HOME_CITY is used for the weather
+# (leave it empty to use the city of this computer's time zone).
+
+MORNING_SUMMARY_TIME = os.environ.get("MORNING_SUMMARY_TIME", "08:00")
+# Language of the texts that code builds (summary, agenda, status): "en" (default) or "es".
+# The model's own answers follow the language of your message.
+LANGUAGE = os.environ.get("LANGUAGE", "en")
+HOME_CITY = os.environ.get("HOME_CITY", "")
 
 # ---------- Telegram interface ----------
 # Read here so all settings live in one place, but only the Telegram interface

@@ -42,6 +42,10 @@ def init_db() -> None:
                 rule TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS feedback (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 rating INTEGER NOT NULL,   -- 1 = thumbs up, -1 = thumbs down
@@ -54,6 +58,29 @@ def init_db() -> None:
 
 
 # ---------- facts ----------
+
+def get_setting(key: str) -> str | None:
+    """A small stored value (for example the user's latest message), or None."""
+    try:
+        with closing(_connect()) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else None
+    except sqlite3.Error:
+        return None  # The table does not exist yet (an old database): nothing stored.
+
+
+def set_setting(key: str, value: str) -> None:
+    """Stores (or replaces) a small value. Never raises: losing it only costs a language guess."""
+    try:
+        with closing(_connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+    except sqlite3.Error:
+        pass
+
 
 def save_fact(text: str) -> int:
     """Stores one fact and returns its id."""

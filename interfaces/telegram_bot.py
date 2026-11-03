@@ -24,10 +24,12 @@ from core import config  # Loads .env on import.
 from core.assistant import (
     MAX_TRACKED_ANSWERS,
     RATE_NEEDS_CORRECTION,
+    RATE_RECORDED,
     RATE_UNKNOWN,
     Assistant,
     AssistantBusy,
 )
+from core import briefing, location
 from core.cards import format_calendar_card
 from core.price_checks import (
     format_check_summary,
@@ -36,24 +38,20 @@ from core.price_checks import (
     run_price_check,
     schedule_text,
 )
-from core.transcribe import TranscriptionError, transcribe
+from core.transcribe import TranscriptionError, extension_for, transcribe
 from integrations.calendar import CalendarError, get_calendar
 from pricewatch import storage as pricewatch_storage
 from pricewatch.report import format_watch_list
+from web import auth as web_auth
 
 # The assistant this interface talks to (tests can replace it).
 assistant = Assistant()
 
 MAX_UNDO_BUTTONS = 50  # How many recent event cards keep a working Undo button.
 
-# Voice notes: limits and the file extension to send to the transcription service.
+# Voice notes: limits.
 MAX_VOICE_SECONDS = 180  # Longer audio is refused (keeps requests small and quick).
 MAX_VOICE_BYTES = 20 * 1024 * 1024  # Telegram bots cannot download files above 20 MB.
-AUDIO_EXTENSIONS = {
-    "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a",
-    "audio/m4a": "m4a", "audio/wav": "wav", "audio/x-wav": "wav", "audio/webm": "webm",
-    "audio/flac": "flac",
-}
 
 # The two buttons shown under every answer. callback_data comes back to us on press.
 FEEDBACK_KEYBOARD = InlineKeyboardMarkup(
@@ -75,6 +73,12 @@ COMMANDS = [
     ("dellesson", "Delete one lesson by its id", "/dellesson 4"),
     ("tracked", "List the products you track, with their ids", "/tracked"),
     ("checkprices", "Check tracked prices now (optionally only one id)", "/checkprices 6"),
+    ("untrack", "Stop tracking a product by its id", "/untrack 5"),
+    ("agenda", "Your calendar for today and tomorrow (or the next N days)", "/agenda 7"),
+    ("city", "Tell me which city you are in (or see it, or reset it)", "/city Guadalajara"),
+    ("summary", "The morning summary, right now", "/summary"),
+    ("status", "What is configured and working", "/status"),
+    ("weblink", "Get a one-time link to sign in to the web app", "/weblink"),
 ]
 
 # Things that are not commands: the user just writes them naturally.
@@ -211,7 +215,7 @@ async def voice_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     mime_type = audio.mime_type or "audio/ogg"  # Telegram voice notes are OGG/Opus.
-    filename = "voice." + AUDIO_EXTENSIONS.get(mime_type, "ogg")
+    filename = "voice." + extension_for(mime_type)
     try:
         telegram_file = await audio.get_file()
         data = bytes(await telegram_file.download_as_bytearray())
@@ -234,19 +238,17 @@ async def feedback_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
     query = update.callback_query
-    await query.answer()  # Stops the button's loading spinner.
+    answer_id = context.bot_data.get("answers", {}).get(query.message.message_id)
+    rating = 1 if query.data == "fb:up" else -1
+    outcome = RATE_UNKNOWN if answer_id is None else assistant.rate(update.effective_user.id, answer_id, rating)
+
+    # The popup is the visible reaction to the press (it also stops the button's spinner).
+    popups = {RATE_RECORDED: "👍 Thanks, noted!", RATE_NEEDS_CORRECTION: "👎 Noted"}
+    await query.answer(popups.get(outcome, ""))
     await query.edit_message_reply_markup(reply_markup=None)  # Remove the buttons.
 
-    answer_id = context.bot_data.get("answers", {}).get(query.message.message_id)
-    if answer_id is None:
-        # The bot restarted since that answer: its context is gone.
-        await query.message.reply_text("I no longer have that answer, so I cannot learn from it.")
-        return
-
-    rating = 1 if query.data == "fb:up" else -1
-    outcome = assistant.rate(update.effective_user.id, answer_id, rating)
-
     if outcome == RATE_UNKNOWN:
+        # The bot restarted since that answer: its context is gone.
         await query.message.reply_text("I no longer have that answer, so I cannot learn from it.")
     elif outcome == RATE_NEEDS_CORRECTION:
         # The next text message from the user will be treated as the correction.
@@ -390,6 +392,104 @@ async def checkprices_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text(format_check_summary(mine)[:4000])
 
 
+# ---------- Agenda, summary, status (built by code, no AI involved) ----------
+
+async def untrack_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/untrack <id> - stops tracking one product."""
+    if not is_allowed(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /untrack <id>  (see the ids with /tracked)")
+        return
+    text = briefing.untrack(update.effective_user.id, int(context.args[0]))
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def agenda_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/agenda [days] - the calendar for today and tomorrow, or for the next N days."""
+    if not is_allowed(update):
+        return
+    days = int(context.args[0]) if context.args and context.args[0].isdigit() else briefing.DEFAULT_AGENDA_DAYS
+    try:
+        text = await asyncio.to_thread(briefing.format_agenda, days)
+    except CalendarError as error:
+        text = f"Calendar problem: {error}"
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def city_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/city [name | reset] - shows, sets or forgets the city you are in (used for the weather)."""
+    if not is_allowed(update):
+        return
+    name = " ".join(context.args or [])
+    if not name:
+        where, source = briefing.home_city()
+        text = (f"I use {briefing._city_name(where)} (from {source}). Change it with /city <name>."
+                if where else "I do not know your city. Tell me with /city <name>.")
+    elif name.lower() in ("reset", "clear", "borrar"):
+        text = ("Forgotten. I will use HOME_CITY or this computer's city again." if location.clear_place()
+                else "There was no saved city.")
+    else:
+        try:
+            place = await asyncio.to_thread(location.set_place, name)
+            text = f"Saved: you are in {location.place_label(place)} (time zone {place.get('timezone')})."
+        except ValueError as error:
+            text = str(error)
+        except LookupError:
+            text = f"I could not find a city called {name!r}. Check the spelling, or add the country: /city Guadalajara, Spain"
+        except Exception as error:
+            print(f"/city failed: {error!r}")
+            text = "I could not look that city up right now. Try again in a moment."
+    await update.message.reply_text(text)
+
+
+async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/summary - the morning summary on demand."""
+    if not is_allowed(update):
+        return
+    text = await asyncio.to_thread(briefing.build_morning_summary, update.effective_user.id)
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/status - what is configured and working."""
+    if not is_allowed(update):
+        return
+    text = await asyncio.to_thread(briefing.format_status, update.effective_user.id)
+    await update.message.reply_text(await assistant.localize(update.effective_user.id, text))
+
+
+async def morning_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs every few minutes; sends the summary once a day after its configured time."""
+    try:
+        if not config.ALLOWED_USER_ID or not briefing.summary_is_due():
+            return
+        text = await asyncio.to_thread(briefing.build_morning_summary, config.ALLOWED_USER_ID)
+        text = await assistant.localize(config.ALLOWED_USER_ID, text)
+        await context.bot.send_message(chat_id=config.ALLOWED_USER_ID, text=text)
+        briefing.mark_summary_sent()  # Only after it was really sent, so a failure retries.
+    except Exception as error:
+        print(f"Morning summary failed: {error!r}")
+
+
+# ---------- Web app ----------
+
+async def weblink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/weblink - sends a one-time sign-in link (valid 5 minutes) for the web app."""
+    if not is_allowed(update):
+        return
+    code = web_auth.create_login_code()
+    # Telegram only turns addresses with a real domain into links, so a localhost address would be
+    # plain text. Monospace makes it tap-to-copy either way, and a real https address is also clickable.
+    await update.message.reply_text(
+        "Open this link to sign in to the web app. It works once and expires in 5 minutes "
+        "(tap it to copy, then paste it in your browser):\n\n"
+        f"<code>{config.WEB_PUBLIC_URL}/login?code={code}</code>",
+        parse_mode="HTML",
+        disable_web_page_preview=True,  # A preview would fetch the link; it must stay unvisited.
+    )
+
+
 # ---------- Startup ----------
 
 async def post_init(app) -> None:
@@ -420,8 +520,15 @@ def build_application():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_reply))
     app.add_handler(CommandHandler("tracked", tracked_command))
     app.add_handler(CommandHandler("checkprices", checkprices_command))
+    app.add_handler(CommandHandler("weblink", weblink_command))
+    app.add_handler(CommandHandler("untrack", untrack_command))
+    app.add_handler(CommandHandler("agenda", agenda_command))
+    app.add_handler(CommandHandler("city", city_command))
+    app.add_handler(CommandHandler("summary", summary_command))
+    app.add_handler(CommandHandler("status", status_command))
     # Check prices periodically. first=60: first run one minute after startup.
     app.job_queue.run_repeating(price_check_job, interval=config.DUE_CHECK_MINUTES * 60, first=60)
+    app.job_queue.run_repeating(morning_summary_job, interval=config.DUE_CHECK_MINUTES * 60, first=75)
     print(f"Price checks at (local time): {schedule_text()}")  # So the schedule is visible at startup.
     return app
 

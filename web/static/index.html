@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Assistant</title>
+  <meta name="description" content="Your personal assistant: talk or type.">
+  <meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Assistant">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="orb" aria-hidden="true"></span>
+        <h1>Assistant</h1>
+      </div>
+      <div class="actions" id="actions" hidden>
+        <button type="button" id="speakToggle" class="icon-btn" aria-live="polite"></button>
+        <button type="button" id="logout" class="icon-btn">⎋</button>
+      </div>
+    </header>
+
+    <section id="login" class="login" hidden>
+      <h2 id="loginTitle"></h2>
+      <p id="loginText"></p>
+      <button type="button" id="loginButton" class="primary" hidden></button>
+      <p id="loginError" class="error-text" role="alert"></p>
+    </section>
+
+    <main id="chat" hidden>
+      <ol id="messages" role="log" aria-live="polite"></ol>
+    </main>
+
+    <div id="status" class="status" role="status" aria-live="polite" hidden>
+      <span id="statusText"></span>
+      <button type="button" id="statusStop" class="link-btn" hidden></button>
+    </div>
+
+    <form id="composer" class="composer" autocomplete="off" hidden>
+      <div id="preview" class="preview" hidden>
+        <img id="previewImage" alt="">
+        <button type="button" id="removePhoto" class="icon-btn small">✕</button>
+      </div>
+      <div class="row">
+        <button type="button" id="attach" class="icon-btn">📷</button>
+        <input type="file" id="photo" accept="image/*" hidden>
+        <textarea id="text" rows="1" enterkeyhint="send" maxlength="4000"></textarea>
+        <button type="submit" id="send" class="icon-btn send">➤</button>
+        <button type="button" id="mic" class="mic">🎤</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="/static/helpers.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
